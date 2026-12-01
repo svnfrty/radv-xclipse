@@ -74,21 +74,46 @@ largest_handle_fd(const native_handle_t *handle)
  * native_handle_t::data[]: the struct has a fixed fd array, so numFds does not shift them. 64-bit fields are stored as low/high int pairs.
  */
 #define SEC_GRALLOC_MAGIC    0x59700795
-#define SEC_HND_MAGIC        5
-#define SEC_HND_WIDTH        30
-#define SEC_HND_HEIGHT       31
-#define SEC_HND_STRIDE       35 /* pixels */
-#define SEC_HND_ALLOC_FORMAT 37 /* HAL format actually allocated */
-#define SEC_HND_LAYOUT       38 /* 1 linear, 2 compressed tiling (probe/gfx/grhandle, ahbx) */
-#define SEC_HND_NUM_PLANES   39
-#define SEC_HND_NUM_BUFS     40 /* dma-bufs: plane i is in data[i] when this is > 1, else all in data[0] */
-#define SEC_HND_PLANE0       41 /* per plane: size, offset, byte stride, alloc width, alloc height */
 #define SEC_HND_PLANE_INTS   10
-/* Layout 2 (GPU-only usage on the 940, 2026-11-08 probe/gfx/ahbstride AHBDUMP): the pixels are
- * SW_4KB_R_X tiles at the pixel stride, then DCC metadata, one byte per 256 B block, from
- * data[82] (= the plane size) to data[81]. Equal when there is none (linear buffers). */
-#define SEC_HND_META_END     81
-#define SEC_HND_META_OFFSET  82
+/* Where each field sits in data[], per handle revision; the revision is found by the magic's
+ * position. The fields are the same, in the same order; newer grallocs inserted ints before them. */
+struct sec_hnd_layout {
+   int magic;
+   int width, height;
+   int stride;       /* pixels */
+   int alloc_format; /* HAL format actually allocated */
+   int layout;       /* 1 linear, 2 compressed tiling (probe/gfx/grhandle, ahbx) */
+   int num_planes;
+   int num_bufs;     /* dma-bufs: plane i is in data[i] when this is > 1, else all in data[0] */
+   int plane0;       /* per plane: size, offset, byte stride, alloc width, alloc height */
+   /* Layout 2 (GPU-only usage on the 940, 2026-11-08 probe/gfx/ahbstride AHBDUMP): the pixels are
+    * SW_4KB_R_X tiles at the pixel stride, then DCC metadata, one byte per 256 B block, from
+    * data[meta_offset] (= the plane size) to data[meta_end]. Equal when there is none (linear
+    * buffers). */
+   int meta_end, meta_offset;
+};
+static const struct sec_hnd_layout sec_hnd_layouts[] = {
+   /* S22 to S25 era grallocs (920, 530, 940): measured on SM-S908B and the 940. */
+   {5, 30, 31, 35, 37, 38, 39, 40, 41, 81, 82},
+   /* S26 (Xclipse 960, s5e9965, Android 17), 2026-12-01 HND_DUMP of a 2340x1080 RGBA8 AHB with
+    * GPU-only usage: magic at 11, 2340 1080 at 54/55, stride 2432 at 59, format 1 at 61, layout 2
+    * at 62, plane0 size 0xab0000 at 65 with alloc 2432x1152 at 71/73, meta 0xab0000..0xabf200 at
+    * 166/165. */
+   {11, 54, 55, 59, 61, 62, 63, 64, 65, 165, 166},
+};
+
+static const struct sec_hnd_layout *
+sec_hnd_layout_of(const native_handle_t *handle)
+{
+   for (unsigned i = 0; i < sizeof(sec_hnd_layouts) / sizeof(sec_hnd_layouts[0]); i++) {
+      const struct sec_hnd_layout *L = &sec_hnd_layouts[i];
+      const int needed = MAX2(L->plane0 + SEC_HND_PLANE_INTS, L->meta_offset + 1);
+      if (handle->numFds + handle->numInts >= needed &&
+          (uint32_t)handle->data[L->magic] == SEC_GRALLOC_MAGIC)
+         return L;
+   }
+   return NULL;
+}
 
 /* AMD modifier for a GFX10.3 SW_4KB_R_X surface without DCC (TILE 23 = ADDR_SW_4KB_R_X). The
  * pipe-xor and packer fields only have to pass validation: the hardware applies the XOR. */
@@ -115,16 +140,17 @@ sec_soc_is_920(void)
    if (cached < 0) {
       char v[PROP_VALUE_MAX] = "";
       __system_property_get("ro.soc.model", v);
-      cached = !strcmp(v, "s5e9925");
+      /* The 960 (s5e9965) pads to 128 like the 920: 2340x1080 -> 2432x1152 (2026-12-01). */
+      cached = !strcmp(v, "s5e9925") || !strcmp(v, "s5e9965");
    }
    return cached;
 }
 
 static void
-sec_mark_uncompressed(const native_handle_t *handle)
+sec_mark_uncompressed(const struct sec_hnd_layout *L, const native_handle_t *handle)
 {
-   const uint64_t start = (uint32_t)handle->data[SEC_HND_META_OFFSET];
-   const uint64_t end = (uint32_t)handle->data[SEC_HND_META_END];
+   const uint64_t start = (uint32_t)handle->data[L->meta_offset];
+   const uint64_t end = (uint32_t)handle->data[L->meta_end];
    const int fd = handle->data[0];
    if (end <= start || fd < 0)
       return;
@@ -171,23 +197,23 @@ sec_hnd_u64(const native_handle_t *handle, int idx)
 }
 
 static int
-samsung_gralloc_get_yuv_info(const native_handle_t *handle, int format, int num_planes,
+samsung_gralloc_get_yuv_info(const struct sec_hnd_layout *L, const native_handle_t *handle, int format, int num_planes,
                              struct u_gralloc_buffer_basic_info *out)
 {
    const int drm_fourcc = sec_yuv_fourcc(format, num_planes);
-   const int num_bufs = handle->data[SEC_HND_NUM_BUFS];
-   const uint64_t height = (uint32_t)handle->data[SEC_HND_HEIGHT];
+   const int num_bufs = handle->data[L->num_bufs];
+   const uint64_t height = (uint32_t)handle->data[L->height];
 
    if (drm_fourcc == -1 || num_bufs < 1 || num_bufs > handle->numFds ||
        (num_bufs > 1 && num_bufs != num_planes) ||
-       handle->numFds + handle->numInts < SEC_HND_PLANE0 + num_planes * SEC_HND_PLANE_INTS) {
+       handle->numFds + handle->numInts < L->plane0 + num_planes * SEC_HND_PLANE_INTS) {
       mesa_loge("Samsung gralloc: unsupported format 0x%x (%d planes, %d buffers)", format,
                 num_planes, num_bufs);
       return -EINVAL;
    }
 
    for (int i = 0; i < num_planes; i++) {
-      const int p = SEC_HND_PLANE0 + i * SEC_HND_PLANE_INTS;
+      const int p = L->plane0 + i * SEC_HND_PLANE_INTS;
       const uint64_t size = sec_hnd_u64(handle, p);
       const uint64_t offset = sec_hnd_u64(handle, p + 2);
       const uint64_t stride = sec_hnd_u64(handle, p + 4);
@@ -218,42 +244,42 @@ samsung_gralloc_get_buffer_info(struct u_gralloc_buffer_handle *hnd,
 {
    const native_handle_t *handle = hnd->handle;
 
-   if (handle->numFds + handle->numInts < SEC_HND_PLANE0 + SEC_HND_PLANE_INTS ||
-       (uint32_t)handle->data[SEC_HND_MAGIC] != SEC_GRALLOC_MAGIC)
+   const struct sec_hnd_layout *L = sec_hnd_layout_of(handle);
+   if (!L)
       return -ENOENT;
 
-   const int format = handle->data[SEC_HND_ALLOC_FORMAT];
-   const int num_planes = handle->data[SEC_HND_NUM_PLANES];
+   const int format = handle->data[L->alloc_format];
+   const int num_planes = handle->data[L->num_planes];
 
    /* data[38] is the layout: 1 linear, 2 the vendor's tiling (GPU-only usage on the 530 and 940,
     * composer buffers everywhere). Layout 2 is described below for 4-byte formats only; any
     * other is still imported as linear and will not match the vendor's: say so, once, with
     * debug.radv_xclipse_log >= 1. */
-   if (handle->data[SEC_HND_LAYOUT] != 1) {
+   if (handle->data[L->layout] != 1) {
       static bool warned;
       if (!warned) {
          warned = true;
          if (u_xclipse_log_on())
             mesa_logw("Samsung gralloc: buffer %dx%d format 0x%x with non-linear layout %d",
-                      handle->data[SEC_HND_WIDTH], handle->data[SEC_HND_HEIGHT], format,
-                      handle->data[SEC_HND_LAYOUT]);
+                      handle->data[L->width], handle->data[L->height], format,
+                      handle->data[L->layout]);
       }
    }
    if (num_planes != 1 || is_hal_format_yuv(format))
-      return samsung_gralloc_get_yuv_info(handle, format, num_planes, out);
+      return samsung_gralloc_get_yuv_info(L, handle, format, num_planes, out);
 
    const int drm_fourcc = get_fourcc_from_hal_format(format);
    if (drm_fourcc == -1)
       return -EINVAL;
 
-   const uint64_t width = (uint32_t)handle->data[SEC_HND_WIDTH];
-   const uint64_t height = (uint32_t)handle->data[SEC_HND_HEIGHT];
-   const uint64_t pixel_stride = (uint32_t)handle->data[SEC_HND_STRIDE];
-   const uint64_t plane_size = sec_hnd_u64(handle, SEC_HND_PLANE0);
-   const uint64_t offset = sec_hnd_u64(handle, SEC_HND_PLANE0 + 2);
-   const uint64_t alloc_w = sec_hnd_u64(handle, SEC_HND_PLANE0 + 6);
-   const uint64_t alloc_h = sec_hnd_u64(handle, SEC_HND_PLANE0 + 8);
-   uint64_t stride = sec_hnd_u64(handle, SEC_HND_PLANE0 + 4);
+   const uint64_t width = (uint32_t)handle->data[L->width];
+   const uint64_t height = (uint32_t)handle->data[L->height];
+   const uint64_t pixel_stride = (uint32_t)handle->data[L->stride];
+   const uint64_t plane_size = sec_hnd_u64(handle, L->plane0);
+   const uint64_t offset = sec_hnd_u64(handle, L->plane0 + 2);
+   const uint64_t alloc_w = sec_hnd_u64(handle, L->plane0 + 6);
+   const uint64_t alloc_h = sec_hnd_u64(handle, L->plane0 + 8);
+   uint64_t stride = sec_hnd_u64(handle, L->plane0 + 4);
 
    /* gralloc leaves the byte stride at 0 for some buffers (e.g. scanout): derive it from the
     * pixel stride and the bytes per pixel. */
@@ -286,13 +312,13 @@ samsung_gralloc_get_buffer_info(struct u_gralloc_buffer_handle *hnd,
     * when width and height are multiples of 128 both fit, and the SoC decides (s5e9925 = 920).
     * The DCC meta size cannot tell them apart (512x512-pixel blocks of 4 KB on both). Other
     * sizes are not measured yet and stay linear. */
-   if (handle->data[SEC_HND_LAYOUT] == 2 && stride == pixel_stride * 4 && pixel_stride % 32 == 0 &&
+   if (handle->data[L->layout] == 2 && stride == pixel_stride * 4 && pixel_stride % 32 == 0 &&
        offset == 0) {
       const bool fits_64k = pixel_stride % 128 == 0 && alloc_h % 128 == 0 && alloc_h >= height;
       const bool fits_4k = pixel_stride == ((width + 31) & ~31ull) && alloc_h == ((height + 31) & ~31ull);
       const bool tiles_64k = fits_64k && (!fits_4k || sec_soc_is_920());
       out->modifier = tiles_64k ? SEC_MOD_64K_R_X : SEC_MOD_4K_R_X;
-      sec_mark_uncompressed(handle);
+      sec_mark_uncompressed(L, handle);
    }
 
    return 0;
