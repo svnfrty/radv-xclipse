@@ -10,6 +10,37 @@
 #include "ac_gpu_info.h"
 #include "ac_guardband.h"
 #include "util/macros.h"
+#include "util/detect_os.h"
+#include <stdlib.h>
+#if DETECT_OS_ANDROID
+#include <android/log.h>
+#include <sys/system_properties.h>
+#endif
+
+/* Xclipse test knob RADV_XCLIPSE_GB / debug.radv_xclipse_gb, read once: 1 = no guard band (primitives
+ * are clipped at the viewport edge), 2 = guard band capped at 2.0, 3 = 1 and no hw screen offset.
+ * Tests whether far-off-screen vertices break coarse rasterization (whole tiles dropped). */
+static int
+xclipse_gb_knob(const struct radeon_info *info)
+{
+   static int knob = -2;
+   if (info->xclipse_model == AC_XCLIPSE_NONE)
+      return 0;
+   if (knob == -2) {
+      const char *e = getenv("RADV_XCLIPSE_GB");
+      int v = e && e[0] ? atoi(e) : 0;
+#if DETECT_OS_ANDROID
+      if (!v) {
+         char b[PROP_VALUE_MAX] = {0};
+         if (__system_property_get("debug.radv_xclipse_gb", b) > 0 && b[0])
+            v = atoi(b);
+      }
+      __android_log_print(ANDROID_LOG_INFO, "RADV_ARM", "[ARM] gb=%d", v);
+#endif
+      knob = v;
+   }
+   return knob;
+}
 
 void
 ac_compute_guardband(const struct radeon_info *info, int minx, int miny,
@@ -22,8 +53,9 @@ ac_compute_guardband(const struct radeon_info *info, int minx, int miny,
    /* Determine the optimal hardware screen offset to center the viewport
     * within the viewport range in order to maximize the guardband size.
     */
-   int hw_screen_offset_x = (maxx + minx) / 2;
-   int hw_screen_offset_y = (maxy + miny) / 2;
+   const int gbk = xclipse_gb_knob(info);
+   int hw_screen_offset_x = gbk == 3 ? 0 : (maxx + minx) / 2;
+   int hw_screen_offset_y = gbk == 3 ? 0 : (maxy + miny) / 2;
 
    /* GFX6-GFX7 need to align the offset to an ubertile consisting of all SEs. */
    const unsigned hw_screen_offset_alignment =
@@ -91,6 +123,13 @@ ac_compute_guardband(const struct radeon_info *info, int minx, int miny,
     */
    guardband_x = MAX2(guardband_x, 1.0);
    guardband_y = MAX2(guardband_y, 1.0);
+   if (gbk == 1 || gbk == 3) {
+      guardband_x = 1.0;
+      guardband_y = 1.0;
+   } else if (gbk == 2) {
+      guardband_x = MIN2(guardband_x, 2.0);
+      guardband_y = MIN2(guardband_y, 2.0);
+   }
 
    float discard_x = 1.0;
    float discard_y = 1.0;

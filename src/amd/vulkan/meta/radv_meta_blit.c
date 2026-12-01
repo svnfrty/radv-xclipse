@@ -532,6 +532,7 @@ radv_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pBlitI
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(radv_image, src_image, pBlitImageInfo->srcImage);
    VK_FROM_HANDLE(radv_image, dst_image, pBlitImageInfo->dstImage);
+   radv_xsd_note_image_write(cmd_buffer, dst_image, "BlitImage", src_image->bindings[0].addr);
 
    if (radv_bc_emulation_format(src_image->vk.format) != VK_FORMAT_UNDEFINED)
       radv_xclipse_bc_census(0x4300000000000000ull ^ ((uint64_t)src_image->vk.format << 40) ^ dst_image->vk.format,
