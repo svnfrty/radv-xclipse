@@ -861,4 +861,8 @@ radv_cmd_buffer_is_transfer_gang(const struct radv_cmd_buffer *cmd_buffer)
    return cmd_buffer->qf == RADV_QUEUE_TRANSFER && cmd_buffer->gang.cs && cmd_buffer->gang.cs->hw_ip == AMD_IP_COMPUTE;
 }
 
+
+void radv_xsd_note_image_write(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *img, const char *what,
+                               uint64_t src_va);
+
 #endif /* RADV_CMD_BUFFER_H */

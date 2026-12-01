@@ -3240,6 +3240,45 @@ radv_parse_binary_debug_info(const struct radv_compiler_info *compiler_info, con
    return dbg;
 }
 
+/* debug.radv_xclipse_dump "h1,h2,...": when a shader whose hash starts with one of these (8 hex chars,
+ * as logged by debug.radv_xclipse_shlog) is created, log its machine code to logcat as hex lines
+ * "[DUMP] <hash> <dword offset>: <8 dwords>" plus its config, for disassembly off the device. */
+static void
+radv_xclipse_dump_shader(const struct radv_device *device, const struct radv_shader_binary *binary,
+                         const uint8_t *hash)
+{
+#if DETECT_OS_ANDROID
+   char v[PROP_VALUE_MAX] = {0};
+   if (__system_property_get("debug.radv_xclipse_dump", v) <= 0 || !v[0])
+      return;
+   if (binary->type != RADV_BINARY_TYPE_LEGACY)
+      return;
+   char h[9];
+   snprintf(h, sizeof(h), "%02x%02x%02x%02x", hash[0], hash[1], hash[2], hash[3]);
+   if (!strstr(v, h))
+      return;
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radv_shader_binary_legacy *bin = (const struct radv_shader_binary_legacy *)binary;
+   const uint32_t *code = (const uint32_t *)bin->data;
+   unsigned n = bin->code_size / 4;
+   AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                   "[DUMP] %s begin stage=%d code=%u exec=%u gfx_level=%d gfx11_core=%d wave=%u vgpr=%u sgpr=%u "
+                   "lds=%u spi_ps_input_ena=%08x spi_ps_input_addr=%08x float_mode=%02x",
+                   h, binary->info.stage, bin->code_size, bin->exec_size, pdev->info.gfx_level,
+                   pdev->info.gfx11_shader_core, binary->info.wave_size, binary->config.num_vgprs,
+                   binary->config.num_sgprs, binary->config.lds_size, binary->config.spi_ps_input_ena,
+                   binary->config.spi_ps_input_addr, binary->config.float_mode);
+   for (unsigned i = 0; i < n; i += 8) {
+      char line[8 * 9 + 1];
+      unsigned len = 0;
+      for (unsigned j = i; j < MIN2(i + 8, n); j++)
+         len += snprintf(line + len, sizeof(line) - len, "%08x ", code[j]);
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[DUMP] %s %04x: %s", h, i, line);
+   }
+   AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[DUMP] %s end", h);
+#endif
+}
+
 VkResult
 radv_shader_create_uncached(struct radv_device *device, const struct radv_shader_binary *binary, bool replayable,
                             struct radv_serialized_shader_arena_block *replay_block, struct radv_shader_debug_info *dbg,
@@ -3254,6 +3293,7 @@ radv_shader_create_uncached(struct radv_device *device, const struct radv_shader
    simple_mtx_init(&shader->replay_mtx, mtx_plain);
 
    _mesa_blake3_compute(binary, binary->total_size, shader->hash);
+   radv_xclipse_dump_shader(device, binary, shader->hash);
 
    vk_pipeline_cache_object_init(&device->vk, &shader->base, &radv_shader_ops, shader->hash, sizeof(shader->hash));
 

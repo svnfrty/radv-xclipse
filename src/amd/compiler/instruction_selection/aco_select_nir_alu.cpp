@@ -1786,7 +1786,7 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
                           nir_src_as_uint(instr->src[1].src), src0_ub <= 0xffffff,
                           src0_ub <= 0x7fffff);
          } else if ((src0_ub <= UINT16_MAX || src1_ub <= UINT16_MAX) &&
-                    ctx->program->gfx_level >= GFX9) {
+                    ctx->program->gfx_level >= GFX9 && !ctx->program->dev.xclipse_no_mad16) {
             bool swap = src0_ub <= UINT16_MAX;
             Temp src0 = get_alu_src(ctx, instr->src[swap]);
             Temp src1 = get_alu_src(ctx, instr->src[!swap]);

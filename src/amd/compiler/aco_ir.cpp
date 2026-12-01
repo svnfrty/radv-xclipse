@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/detect_os.h"
+#if DETECT_OS_ANDROID
+#include <sys/system_properties.h>
+#endif
 #include "aco_ir.h"
 
 #include "aco_builder.h"
@@ -95,6 +99,16 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
    program->dev.physical_sgprs = options->compiler_info->num_physical_sgprs_per_simd;
    program->dev.sgpr_alloc_granule = options->compiler_info->sgpr_alloc_granularity;
    program->dev.sgpr_limit = options->compiler_info->max_sgpr_alloc;
+   /* Xclipse test knob debug.radv_xclipse_nomad16 1: no 16-bit split of 32-bit multiplies.
+    * Every debug.radv_* prop is part of the shader cache key. */
+   program->dev.xclipse_no_mad16 = false;
+#if DETECT_OS_ANDROID
+   if (options->compiler_info->desc_gfx_level != options->compiler_info->gfx_level) {
+      char v[PROP_VALUE_MAX] = {0};
+      __system_property_get("debug.radv_xclipse_nomad16", v);
+      program->dev.xclipse_no_mad16 = v[0] == '1';
+   }
+#endif
    program->dev.physical_vgprs = options->compiler_info->num_physical_wave64_vgprs_per_simd;
    program->dev.vgpr_alloc_granule = options->compiler_info->wave64_vgpr_alloc_granularity;
    program->dev.vgpr_limit = options->compiler_info->max_vgpr_alloc;

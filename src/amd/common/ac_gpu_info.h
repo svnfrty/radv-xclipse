@@ -283,8 +283,9 @@ struct ac_xclipse_chip {
    bool unstable;           /* refused (apps get the vendor driver) unless MESA_XCLIPSE_UNSTABLE=1 */
    struct ac_xclipse_pbb pbb;
    bool no_alternate_rbs;   /* PA_SC_MODE_CNTL_0.ALTERNATE_RBS_PER_TILE must stay 0: with it set, the
-                             * viewport scissor is not applied correctly in the screen tiles of
-                             * alternating RBs, and draws write far outside a small scissor. */
+                             * viewport scissor is not applied in the screen tiles of alternating RBs
+                             * (draws write far outside a small scissor; Bloodborne's 128x128
+                             * tiled lighting became a 32x64 checker). Debug knob debug.radv_xclipse_sc 2. */
 };
 
 struct radeon_info {

@@ -759,6 +759,16 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
       out->min_sgpr_alloc = 108;
       out->max_sgpr_alloc = 108; /* includes VCC, which can be treated as s[106-107] on GFX10+ */
       out->sgpr_alloc_granularity = 108;
+      /* Xclipse: RADV_XCLIPSE_NOVCC / debug.radv_xclipse_novcc 1 keeps ACO out of s[106-107] (VCC),
+       * which upstream lets it allocate as ordinary SGPRs on GFX10+ (e.g. the top of an s_load_b512
+       * or an image descriptor tuple). Tests whether this chip honours that. */
+      if (info->xclipse_model != AC_XCLIPSE_NONE) {
+         const char *src;
+         int novcc = xclipse_knob_int("RADV_XCLIPSE_NOVCC", "debug.radv_xclipse_novcc", &src);
+         if (novcc > 0)
+            out->max_sgpr_alloc = 106;
+         RADV_LOGI("[XCLIPSE] novcc=%d (from %s) -> max_sgpr_alloc=%u", novcc, src, out->max_sgpr_alloc);
+      }
    } else if (info->family == CHIP_TONGA || info->family == CHIP_ICELAND) {
       /* SGPRInitBug: Due to a HW bug, we always have to allocate the same amount of SGPRs. */
       out->num_physical_sgprs_per_simd = 800;
@@ -2051,6 +2061,13 @@ void ac_fill_hw_info(struct radeon_info *info, const struct drm_amdgpu_info_devi
    }
 
    info->num_rb = util_bitcount64(info->enabled_rb_mask);
+   AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                   "[ARM] topo max_se=%u num_se=%u sa/se=%u cu/sh=%u num_cu=%u max_rb=%u num_rb=%u "
+                   "rb_mask=0x%llx steer=0x%x raster=0x%x/0x%x cu_mask=%x,%x,%x,%x",
+                   info->max_se, info->num_se, info->max_sa_per_se, info->num_cu_per_sh, info->num_cu,
+                   info->max_render_backends, info->num_rb, (unsigned long long)info->enabled_rb_mask,
+                   info->pa_sc_tile_steering_override, info->pa_sc_raster_config, info->pa_sc_raster_config_1,
+                   info->cu_mask[0][0], info->cu_mask[0][1], info->cu_mask[1][0], info->cu_mask[1][1]);
 
    /* On GFX10, only whole WGPs (in units of 2 CUs) can be disabled,
     * and max - min <= 2.

@@ -2067,6 +2067,8 @@ VKAPI_ATTR void VKAPI_CALL
 radv_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image_h, VkImageLayout imageLayout,
                         const VkClearColorValue *pColor, uint32_t rangeCount, const VkImageSubresourceRange *pRanges)
 {
+   radv_xsd_note_image_write(radv_cmd_buffer_from_handle(commandBuffer), radv_image_from_handle(image_h),
+                             "ClearColorImage", 0);
    radv_cmd_clear_image(commandBuffer, image_h, imageLayout, (const VkClearValue *)pColor, rangeCount, pRanges);
 }
 

@@ -13,6 +13,7 @@
 #include "meta/radv_meta.h"
 #include "radv_logcat.h"
 #include "ac_xclipse_log.h"
+#include "util/os_time.h"
 #include "vk_enum_to_str.h"
 #include "tools/radv_debug_hang.h"
 #include "tools/radv_rmv.h"
@@ -2167,6 +2168,357 @@ radv_cmd_buffer_debug_after_draw(struct radv_cmd_buffer *cmd_buffer, enum ac_bar
 
    if (radv_device_fault_detection_enabled(device))
       radv_cmd_buffer_trace_emit(cmd_buffer);
+}
+
+/* debug.radv_xclipse_fullsync 1 (live, read at vkBeginCommandBuffer): after every draw and dispatch,
+ * wait for idle and write back + invalidate every cache (I$, K$, GL0/GL1, L2, CB/DB and metadata).
+ * Tests whether the lighting checker is stale data in a per-SE/per-RB cache. */
+static bool radv_xsd_fullsync;
+
+static void
+radv_xsd_fullsync_after(struct radv_cmd_buffer *cmd_buffer, enum ac_barrier_flags flags)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   struct radv_cmd_stream *cs = radv_get_pm4_cs(cmd_buffer);
+   enum ac_rgp_flush_bits rgp_flush_bits = 0;
+
+   flags |= AC_BARRIER_ALL_COMPUTE & ~(AC_BARRIER_PIPELINESTAT_START | AC_BARRIER_PIPELINESTAT_STOP);
+   if (cmd_buffer->qf == RADV_QUEUE_GENERAL)
+      flags |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_AND_INV_CB |
+               AC_BARRIER_SYNC_AND_INV_CB_META | AC_BARRIER_SYNC_AND_INV_DB |
+               (pdev->info.gfx_level < GFX10 ? AC_BARRIER_SYNC_AND_INV_DB_META : 0) |
+               (pdev->info.gfx_level < GFX12 ? AC_BARRIER_INV_L2_METADATA : 0);
+   radv_cs_emit_cache_flush(device->ws, cs, pdev->info.gfx_level, &cmd_buffer->eop_fence_idx,
+                            cmd_buffer->eop_fence_va, flags, &rgp_flush_bits, AC_PWS_ACQUIRE_POINT_PFP,
+                            cmd_buffer->eop_bug_va);
+}
+
+/* debug.radv_xclipse_rb "<fs hash>[,<fs hash>...] <n>" (re-armed whenever the value changes): after
+ * each of the next <n> draws of each listed fragment shader, wait for idle, flush every cache and
+ * CP-DMA the raw memory of every colour attachment into a host buffer. About 2 s later the buffers are
+ * written to /sdcard/Android/data/com.ducvd89.bloodborne/cache/rb-<seq>-<hash>-a<att>.bin and a
+ * "[RB]" line (size, pitch, bpe, swizzle mode, format) goes to logcat. Raw = tiled unless the image
+ * is linear: pair with debug.radv_xclipse_swmode 3. */
+static int radv_xsd_decode(const uint32_t *d, uint64_t *va, uint32_t *w, uint32_t *h, uint32_t *fmt, uint32_t *sw);
+#define RADV_XSD_RB_MAXH 4
+#define RADV_XSD_RB_MAXP 320
+struct radv_xsd_rb_pending {
+   struct radv_device *device;
+   struct radeon_winsys_bo *bo;
+   uint64_t size, t_ns;
+   uint32_t hash, seq, att, w, h, pitch, bpe, sw, fmt;
+   char name[48]; /* chain captures: file name instead of rb-<seq>-<hash>-a<att> */
+};
+static simple_mtx_t radv_xsd_rb_mtx = SIMPLE_MTX_INITIALIZER;
+static char radv_xsd_rb_arg[PROP_VALUE_MAX];
+static uint32_t radv_xsd_rb_hash[RADV_XSD_RB_MAXH], radv_xsd_rb_left[RADV_XSD_RB_MAXH];
+static unsigned radv_xsd_rb_nh;
+static uint32_t radv_xsd_rb_seq;
+static struct radv_xsd_rb_pending radv_xsd_rb_p[RADV_XSD_RB_MAXP];
+static unsigned radv_xsd_rb_np;
+static bool radv_xsd_rb_on; /* armed or pending: the draw path only tests this */
+/* debug.radv_xclipse_rbva "<va hex>:<size hex>[,...]": extra raw ranges (e.g. textures a traced shader
+ * reads) copied with every capture, saved as a10, a11, ... (sign-extended or not, both work). */
+#define RADV_XSD_RB_MAXVA 4
+static uint64_t radv_xsd_rb_va[RADV_XSD_RB_MAXVA], radv_xsd_rb_vsz[RADV_XSD_RB_MAXVA];
+static unsigned radv_xsd_rb_nva;
+
+static void
+radv_xsd_rb_parse_va(const char *arg)
+{
+   unsigned n = 0;
+   const char *c = arg;
+   while (*c && n < RADV_XSD_RB_MAXVA) {
+      unsigned long long va, sz;
+      int used = 0;
+      if (sscanf(c, "%llx:%llx%n", &va, &sz, &used) != 2)
+         break;
+      radv_xsd_rb_va[n] = va & 0xffffffffffffull;
+      if (radv_xsd_rb_va[n] & (1ull << 47))
+         radv_xsd_rb_va[n] |= 0xffff000000000000ull;
+      radv_xsd_rb_vsz[n++] = sz;
+      c += used;
+      if (*c != ',')
+         break;
+      c++;
+   }
+   radv_xsd_rb_nva = n;
+}
+
+/* debug.radv_xclipse_rbchain "<start fs> <end fs> <frames> <max draws>" (re-armed when it changes):
+ * from the next draw of <start fs>, capture colour attachment 0 of that draw (the same image, by VA)
+ * after EVERY draw recorded in the same command buffer, up to the next <end fs> draw or <max draws>;
+ * then wait for the next <start fs> and repeat, <frames> times. Files rbc-f<frame>-d<idx>-<fs>.bin. */
+static char radv_xsd_ch_arg[PROP_VALUE_MAX];
+static uint32_t radv_xsd_ch_start, radv_xsd_ch_end, radv_xsd_ch_frames, radv_xsd_ch_max;
+static uint32_t radv_xsd_ch_frame, radv_xsd_ch_idx;
+static const void *radv_xsd_ch_cmd; /* non-NULL while inside a chain */
+static uint64_t radv_xsd_ch_va, radv_xsd_ch_size;
+static uint32_t radv_xsd_ch_w, radv_xsd_ch_h, radv_xsd_ch_pitch, radv_xsd_ch_bpe, radv_xsd_ch_fmt;
+
+static void
+radv_xsd_ch_arm(const char *arg)
+{
+   simple_mtx_lock(&radv_xsd_rb_mtx);
+   if (strcmp(arg, radv_xsd_ch_arg)) {
+      snprintf(radv_xsd_ch_arg, sizeof(radv_xsd_ch_arg), "%s", arg);
+      unsigned a = 0, b = 0, f = 0, m = 0;
+      radv_xsd_ch_frames = 0;
+      radv_xsd_ch_cmd = NULL;
+      if (sscanf(arg, "%x %x %u %u", &a, &b, &f, &m) == 4 && f && m) {
+         radv_xsd_ch_start = a;
+         radv_xsd_ch_end = b;
+         radv_xsd_ch_frames = f;
+         radv_xsd_ch_max = m;
+         radv_xsd_ch_frame = 0;
+      }
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[RB] chain armed '%s': %08x..%08x frames=%u max=%u", arg,
+                      radv_xsd_ch_start, radv_xsd_ch_end, radv_xsd_ch_frames, radv_xsd_ch_max);
+   }
+   if (radv_xsd_ch_frames)
+      radv_xsd_rb_on = true;
+   simple_mtx_unlock(&radv_xsd_rb_mtx);
+}
+
+static void
+radv_xsd_rb_arm(const char *arg)
+{
+   simple_mtx_lock(&radv_xsd_rb_mtx);
+   if (strcmp(arg, radv_xsd_rb_arg)) {
+      snprintf(radv_xsd_rb_arg, sizeof(radv_xsd_rb_arg), "%s", arg);
+      radv_xsd_rb_nh = 0;
+      const char *c = arg;
+      while (*c && radv_xsd_rb_nh < RADV_XSD_RB_MAXH) {
+         char *end;
+         unsigned long h = strtoul(c, &end, 16);
+         if (end == c)
+            break;
+         radv_xsd_rb_hash[radv_xsd_rb_nh++] = (uint32_t)h;
+         c = end;
+         if (*c != ',')
+            break;
+         c++;
+      }
+      unsigned n = 2;
+      if (*c == ' ')
+         n = (unsigned)strtoul(c + 1, NULL, 10);
+      for (unsigned i = 0; i < radv_xsd_rb_nh; i++)
+         radv_xsd_rb_left[i] = n;
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[RB] armed '%s': %u shaders x %u", arg, radv_xsd_rb_nh, n);
+   }
+   radv_xsd_rb_on = radv_xsd_rb_nh || radv_xsd_rb_np || radv_xsd_ch_frames;
+   simple_mtx_unlock(&radv_xsd_rb_mtx);
+}
+
+/* Write out captures recorded long enough ago that the GPU has run them. */
+static void
+radv_xsd_rb_flush(void)
+{
+   if (!radv_xsd_rb_np)
+      return;
+   simple_mtx_lock(&radv_xsd_rb_mtx);
+   /* Read the clock under the lock: a capture recorded by another thread just before would
+    * otherwise look 2^64 ns old and be freed while the GPU still uses it. */
+   const int64_t now = (int64_t)os_time_get_nano();
+   for (unsigned i = 0; i < radv_xsd_rb_np;) {
+      struct radv_xsd_rb_pending *e = &radv_xsd_rb_p[i];
+      if (now - (int64_t)e->t_ns < 3000000000ll) {
+         i++;
+         continue;
+      }
+      char path[192];
+      if (e->name[0])
+         snprintf(path, sizeof(path), "/sdcard/Android/data/com.ducvd89.bloodborne/cache/%s", e->name);
+      else
+         snprintf(path, sizeof(path), "/sdcard/Android/data/com.ducvd89.bloodborne/cache/rb-%03u-%08x-a%u.bin",
+                  e->seq, e->hash, e->att);
+      void *ptr = e->device->ws->buffer_map(e->device->ws, e->bo, false, NULL);
+      FILE *f = ptr ? fopen(path, "wb") : NULL;
+      size_t wr = f ? fwrite(ptr, 1, e->size, f) : 0;
+      if (f)
+         fclose(f);
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                      "[RB] %s %s bytes=%llu/%llu %ux%u pitch=%u bpe=%u sw=%u vkfmt=%u", path,
+                      f ? "ok" : (ptr ? strerror(errno) : "map failed"), (unsigned long long)wr,
+                      (unsigned long long)e->size, e->w, e->h, e->pitch, e->bpe, e->sw, e->fmt);
+      if (ptr)
+         e->device->ws->buffer_unmap(e->device->ws, e->bo, false);
+      radv_bo_destroy(e->device, NULL, e->bo);
+      radv_xsd_rb_p[i] = radv_xsd_rb_p[--radv_xsd_rb_np];
+   }
+   radv_xsd_rb_on = radv_xsd_rb_nh || radv_xsd_rb_np || radv_xsd_ch_frames;
+   simple_mtx_unlock(&radv_xsd_rb_mtx);
+}
+
+static void
+radv_xsd_rb_after_draw(struct radv_cmd_buffer *cmd_buffer)
+{
+   const struct radv_shader *fs = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
+   if (!fs)
+      return;
+   const uint32_t hf = (uint32_t)fs->hash[0] << 24 | (uint32_t)fs->hash[1] << 16 | (uint32_t)fs->hash[2] << 8 | fs->hash[3];
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   simple_mtx_lock(&radv_xsd_rb_mtx);
+   if (radv_xsd_ch_frames && radv_xsd_ch_frame < radv_xsd_ch_frames) {
+      const struct radv_rendering_state *cr = &cmd_buffer->state.render;
+      if (!radv_xsd_ch_cmd && hf == radv_xsd_ch_start && cr->color_att_count && cr->color_att[0].iview) {
+         const struct radv_image *img = cr->color_att[0].iview->image;
+         radv_xsd_ch_cmd = cmd_buffer;
+         radv_xsd_ch_idx = 0;
+         radv_xsd_ch_va = img->bindings[0].addr;
+         radv_xsd_ch_size = img->size;
+         radv_xsd_ch_w = img->vk.extent.width;
+         radv_xsd_ch_h = img->vk.extent.height;
+         radv_xsd_ch_pitch = img->planes[0].surface.u.gfx9.surf_pitch;
+         radv_xsd_ch_bpe = img->planes[0].surface.bpe;
+         radv_xsd_ch_fmt = img->vk.format;
+      }
+      if (radv_xsd_ch_cmd == cmd_buffer && radv_xsd_rb_np < RADV_XSD_RB_MAXP) {
+         struct radeon_winsys_bo *bo = NULL;
+         if (radv_bo_create(device, NULL, align64(radv_xsd_ch_size, 4096), 4096, RADEON_DOMAIN_GTT,
+                            RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING,
+                            RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &bo) == VK_SUCCESS) {
+            radv_cs_add_buffer(device->ws, radv_get_pm4_cs(cmd_buffer)->b, bo);
+            radv_xsd_fullsync_after(cmd_buffer, AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS);
+            radv_cp_dma_copy_memory(cmd_buffer, radv_xsd_ch_va, radv_buffer_get_va(bo), radv_xsd_ch_size);
+            radv_cp_dma_wait_for_idle(cmd_buffer);
+            cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2 | AC_BARRIER_INV_VMEM;
+            struct radv_xsd_rb_pending *e = &radv_xsd_rb_p[radv_xsd_rb_np++];
+            *e = (struct radv_xsd_rb_pending){
+               .device = device, .bo = bo, .size = radv_xsd_ch_size, .t_ns = os_time_get_nano(), .hash = hf,
+               .seq = radv_xsd_ch_idx, .att = 0, .w = radv_xsd_ch_w, .h = radv_xsd_ch_h,
+               .pitch = radv_xsd_ch_pitch, .bpe = radv_xsd_ch_bpe, .sw = 0, .fmt = radv_xsd_ch_fmt,
+            };
+            snprintf(e->name, sizeof(e->name), "rbc-f%u-d%03u-%08x.bin", radv_xsd_ch_frame, radv_xsd_ch_idx, hf);
+            const VkRect2D *ra = &cmd_buffer->state.render.area;
+            AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[RB] chain f%u d%03u fs=%08x att0va=%llx area=%ux%u",
+                            radv_xsd_ch_frame, radv_xsd_ch_idx, hf,
+                            cr->color_att_count && cr->color_att[0].iview
+                               ? (unsigned long long)cr->color_att[0].iview->image->bindings[0].addr
+                               : 0ull,
+                            ra->extent.width, ra->extent.height);
+         }
+         radv_xsd_ch_idx++;
+         if (hf == radv_xsd_ch_end || radv_xsd_ch_idx >= radv_xsd_ch_max) {
+            radv_xsd_ch_cmd = NULL;
+            radv_xsd_ch_frame++;
+         }
+      }
+   }
+   unsigned k = 0;
+   while (k < radv_xsd_rb_nh && radv_xsd_rb_hash[k] != hf)
+      k++;
+   if (k == radv_xsd_rb_nh || !radv_xsd_rb_left[k]) {
+      simple_mtx_unlock(&radv_xsd_rb_mtx);
+      return;
+   }
+   radv_xsd_rb_left[k]--;
+   const uint32_t seq = radv_xsd_rb_seq++;
+   const struct radv_rendering_state *r = &cmd_buffer->state.render;
+   bool synced = false;
+   for (unsigned i = 0; i <= r->color_att_count && radv_xsd_rb_np < RADV_XSD_RB_MAXP; i++) {
+      /* i == color_att_count: the depth/stencil attachment, saved as a9 */
+      const struct radv_image_view *iview = i < r->color_att_count ? r->color_att[i].iview : r->ds_att.iview;
+      if (!iview)
+         continue;
+      const struct radv_image *img = iview->image;
+      const struct radeon_surf *surf = &img->planes[0].surface;
+      uint64_t size = img->size;
+      struct radeon_winsys_bo *bo = NULL;
+      if (radv_bo_create(device, NULL, align64(size, 4096), 4096, RADEON_DOMAIN_GTT,
+                         RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING, RADV_BO_PRIORITY_UPLOAD_BUFFER,
+                         0, true, &bo) != VK_SUCCESS) {
+         AC_XCLIPSE_LOGP(ANDROID_LOG_WARN, "RADV_ARM", "[RB] bo alloc failed (%llu bytes)", (unsigned long long)size);
+         break;
+      }
+      radv_cs_add_buffer(device->ws, radv_get_pm4_cs(cmd_buffer)->b, bo);
+      if (!synced) {
+         radv_xsd_fullsync_after(cmd_buffer, AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS);
+         synced = true;
+      }
+      radv_cp_dma_copy_memory(cmd_buffer, img->bindings[0].addr, radv_buffer_get_va(bo), size);
+      radv_xsd_rb_p[radv_xsd_rb_np++] = (struct radv_xsd_rb_pending){
+         .device = device, .bo = bo, .size = size, .t_ns = os_time_get_nano(), .hash = hf, .seq = seq, .att = i < r->color_att_count ? i : 9,
+         .w = img->vk.extent.width, .h = img->vk.extent.height, .pitch = surf->u.gfx9.surf_pitch, .bpe = surf->bpe,
+         .sw = surf->u.gfx9.swizzle_mode, .fmt = img->vk.format,
+      };
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                      "[RB] capture #%u fs=%08x att%u va=%llx size=%llu %ux%u pitch=%u sw=%u vkfmt=%u", seq, hf, i,
+                      (unsigned long long)img->bindings[0].addr, (unsigned long long)size, img->vk.extent.width,
+                      img->vk.extent.height, surf->u.gfx9.surf_pitch, surf->u.gfx9.swizzle_mode, img->vk.format);
+   }
+   for (unsigned j = 0; j < radv_xsd_rb_nva && radv_xsd_rb_np < RADV_XSD_RB_MAXP; j++) {
+      struct radeon_winsys_bo *bo = NULL;
+      const uint64_t size = radv_xsd_rb_vsz[j];
+      if (radv_bo_create(device, NULL, align64(size, 4096), 4096, RADEON_DOMAIN_GTT,
+                         RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING, RADV_BO_PRIORITY_UPLOAD_BUFFER,
+                         0, true, &bo) != VK_SUCCESS)
+         break;
+      radv_cs_add_buffer(device->ws, radv_get_pm4_cs(cmd_buffer)->b, bo);
+      if (!synced) {
+         radv_xsd_fullsync_after(cmd_buffer, AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS);
+         synced = true;
+      }
+      radv_cp_dma_copy_memory(cmd_buffer, radv_xsd_rb_va[j], radv_buffer_get_va(bo), size);
+      radv_xsd_rb_p[radv_xsd_rb_np++] = (struct radv_xsd_rb_pending){
+         .device = device, .bo = bo, .size = size, .t_ns = os_time_get_nano(), .hash = hf, .seq = seq,
+         .att = 10 + j, .w = 0, .h = 0, .pitch = 0, .bpe = 0, .sw = 0, .fmt = 0,
+      };
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[RB] capture #%u fs=%08x va%u=%llx size=%llu", seq, hf, j,
+                      (unsigned long long)radv_xsd_rb_va[j], (unsigned long long)size);
+   }
+   /* Buffers bound to the graphics descriptor sets (the guest's constant/storage buffers), up to
+    * 64 KB each, saved as a<20 + 8 * set + binding>. */
+   {
+      struct radv_descriptor_state *dst = radv_get_descriptors_state(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      u_foreach_bit (si, dst->valid) {
+         struct radv_descriptor_set *set = dst->sets[si];
+         if (si > 3 || !set || !set->header.layout || !set->header.mapped_ptr)
+            continue;
+         const struct radv_descriptor_set_layout *l = set->header.layout;
+         for (unsigned b = 0; b < l->binding_count && b < 8 && radv_xsd_rb_np < RADV_XSD_RB_MAXP; b++) {
+            const struct radv_descriptor_set_binding_layout *bl = &l->binding[b];
+            if (bl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && bl->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+               continue;
+            if (bl->offset + bl->size > set->header.size)
+               continue;
+            const uint32_t *d = (const uint32_t *)((const char *)set->header.mapped_ptr + bl->offset);
+            uint64_t bva;
+            uint32_t w, h, fmt, sw;
+            if (radv_xsd_decode(d, &bva, &w, &h, &fmt, &sw) != 2 || !w || w > 65536)
+               continue;
+            if (bva & (1ull << 47))
+               bva |= 0xffff000000000000ull;
+            struct radeon_winsys_bo *bo = NULL;
+            if (radv_bo_create(device, NULL, 4096 * DIV_ROUND_UP(w + 64, 4096), 4096, RADEON_DOMAIN_GTT,
+                               RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING,
+                               RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &bo) != VK_SUCCESS)
+               break;
+            radv_cs_add_buffer(device->ws, radv_get_pm4_cs(cmd_buffer)->b, bo);
+            if (!synced) {
+               radv_xsd_fullsync_after(cmd_buffer, AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS);
+               synced = true;
+            }
+            /* CP DMA wants 4-byte alignment: copy from the aligned-down start, note the skew. */
+            const uint64_t a0 = bva & ~3ull;
+            const uint64_t sz = align64(w + (bva - a0), 4);
+            radv_cp_dma_copy_memory(cmd_buffer, a0, radv_buffer_get_va(bo), sz);
+            radv_xsd_rb_p[radv_xsd_rb_np++] = (struct radv_xsd_rb_pending){
+               .device = device, .bo = bo, .size = sz, .t_ns = os_time_get_nano(), .hash = hf, .seq = seq,
+               .att = 20 + 8 * si + b, .w = w, .h = (uint32_t)(bva - a0), .pitch = 0, .bpe = 0, .sw = 0, .fmt = 0,
+            };
+            AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[RB] capture #%u fs=%08x set%u b%u buf va=%llx bytes=%u",
+                            seq, hf, si, b, (unsigned long long)bva, w);
+         }
+      }
+   }
+   if (synced) {
+      radv_cp_dma_wait_for_idle(cmd_buffer);
+      cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2 | AC_BARRIER_INV_VMEM;
+   }
+   radv_xsd_rb_on = true;
+   simple_mtx_unlock(&radv_xsd_rb_mtx);
 }
 
 static void
@@ -4754,6 +5106,12 @@ radv_intersect_scissor(const VkRect2D *a, const VkRect2D *b)
    return ret;
 }
 
+/* debug.radv_xclipse_sc (live): 1 = light VS (fc044e8b) draws ignore the app scissor (viewport scissor only);
+ * 2 = PA_SC_MODE_CNTL_0.ALTERNATE_RBS_PER_TILE off; 3 = scissor via GENERIC_SCISSOR, VPORT_SCISSOR_ENABLE off. */
+static unsigned radv_xsd_sc;
+static bool radv_xsd_sc_ever;
+static uint32_t radv_xsd_h32(const struct radv_shader *s);
+
 static void
 radv_emit_scissor_state(struct radv_cmd_buffer *cmd_buffer)
 {
@@ -4771,6 +5129,9 @@ radv_emit_scissor_state(struct radv_cmd_buffer *cmd_buffer)
    for (unsigned i = 0; i < d->vk.vp.scissor_count; i++) {
       VkRect2D viewport_scissor = radv_scissor_from_viewport(d->vp_xform[i].scale, d->vp_xform[i].translate);
       VkRect2D scissor = radv_intersect_scissor(&d->vk.vp.scissors[i], &viewport_scissor);
+      if (radv_xsd_sc == 1 &&
+          radv_xsd_h32(cmd_buffer->state.shaders[MESA_SHADER_VERTEX]) == 0xfc044e8bu)
+         scissor = viewport_scissor;
 
       uint32_t minx = scissor.offset.x;
       uint32_t miny = scissor.offset.y;
@@ -4799,6 +5160,18 @@ radv_emit_scissor_state(struct radv_cmd_buffer *cmd_buffer)
       }
    }
 
+   if (radv_xsd_sc_ever && pdev->info.gfx_level < GFX12) {
+      uint32_t gtl = S_028240_WINDOW_OFFSET_DISABLE(1), gbr = S_028244_BR_X(16384) | S_028244_BR_Y(16384);
+      if (radv_xsd_sc == 3) {
+         VkRect2D vs0 = radv_scissor_from_viewport(d->vp_xform[0].scale, d->vp_xform[0].translate);
+         VkRect2D s0 = radv_intersect_scissor(&d->vk.vp.scissors[0], &vs0);
+         gtl |= S_028240_TL_X(s0.offset.x) | S_028240_TL_Y_GFX6(s0.offset.y);
+         gbr = S_028244_BR_X(s0.offset.x + s0.extent.width) | S_028244_BR_Y(s0.offset.y + s0.extent.height);
+      }
+      radeon_set_context_reg_seq(R_028240_PA_SC_GENERIC_SCISSOR_TL, 2);
+      radeon_emit(gtl);
+      radeon_emit(gbr);
+   }
    radeon_end();
 }
 
@@ -8633,6 +9006,435 @@ radv_init_default_state(struct radv_cmd_buffer *cmd_buffer)
    }
 }
 
+/* Shader debugging for finding a misrendering shader without app-side tools (no debuggable APK).
+ *   debug.radv_xclipse_shlog 1   log each compute dispatch and draw once per shader + size:
+ *                                "[SH] CS h=<8 hex> grid=..." / "[SH] DRAW fs=<8 hex> vs=<8 hex> area=...".
+ *   debug.radv_xclipse_skip  h1,h2,...  skip every dispatch whose compute shader, or draw whose
+ *                                fragment shader, starts with one of these hashes (8 hex chars, first
+ *                                4 bytes of the shader's blake3, as logged).
+ *   debug.radv_xclipse_skiprange "fs|cs <lo>-<hi> [WxH]"   skip draws (fs: by fragment shader) or
+ *                                dispatches (cs) whose hash is in [lo, hi] (hex); with WxH only draws
+ *                                whose render area is that size. For bisecting a misrendering shader.
+ * Both are re-read about every 0.5 s (at vkBeginCommandBuffer), so they can be changed while the game
+ * runs. The hash is of the compiled binary: it changes when the driver build changes. */
+#define RADV_XSD_SEEN 8192
+#define RADV_XSD_MAX_SKIP 32
+static simple_mtx_t radv_xsd_mtx = SIMPLE_MTX_INITIALIZER;
+static uint64_t radv_xsd_seen[RADV_XSD_SEEN];
+static unsigned radv_xsd_nseen;
+static uint64_t radv_xsd_last_ns;
+static bool radv_xsd_log;
+static unsigned radv_xsd_nskip;
+static uint32_t radv_xsd_skip[RADV_XSD_MAX_SKIP];
+static bool radv_xsd_active; /* log or skip on: the draw/dispatch paths only test this */
+static int radv_xsd_rkind; /* 0 off, 1 fs, 2 cs */
+/* debug.radv_xclipse_trace <fs hash>: at draws with that fragment shader, log every image/buffer its
+ *   descriptor sets hold (base VA, size, format, swizzle mode) and its attachments.
+ * debug.radv_xclipse_watch "<va hex> [size hex]": log every draw (attachments, storage descriptors),
+ *   dispatch (storage descriptors) and copy/blit/clear/resolve whose destination overlaps that range. */
+static uint32_t radv_xsd_trace;
+/* debug.radv_xclipse_nodbt 1: never enable the depth bounds test (live, takes effect on the next
+ * depth/stencil state emit). Tests whether depth-bounds culling makes the lighting checker. */
+static bool radv_xsd_nodbt;
+/* debug.radv_xclipse_nozlight "<vs hash>" (live; "1" = fc044e8b, the light-volume VS): depth test and
+ * depth bounds off for draws with that vertex shader. Tests whether the DB rejects the light blocks. */
+static uint32_t radv_xsd_nozlight;
+static bool radv_xsd_nozl_stencil; /* "s" in the prop: also stencil test off */
+static unsigned radv_xsd_nozl_nlog;
+static bool radv_xsd_nozl_logonly;
+static uint64_t radv_xsd_wva, radv_xsd_wsize;
+static unsigned radv_xsd_nlog; /* trace/watch lines so far (capped) */
+static uint64_t radv_xsd_seq;  /* commands seen while watching, for ordering */
+#define RADV_XSD_MAX_TRACE 3000
+static uint32_t radv_xsd_rlo, radv_xsd_rhi, radv_xsd_rw, radv_xsd_rh;
+
+static inline uint32_t
+radv_xsd_h32(const struct radv_shader *s)
+{
+   return s ? ((uint32_t)s->hash[0] << 24 | (uint32_t)s->hash[1] << 16 | (uint32_t)s->hash[2] << 8 | s->hash[3]) : 0;
+}
+
+static void
+radv_xsd_reload(void)
+{
+   uint64_t now = os_time_get_nano();
+   if (radv_xsd_last_ns && now - radv_xsd_last_ns < 500000000ull)
+      return;
+   radv_xsd_last_ns = now;
+#if DETECT_OS_ANDROID
+   char v[PROP_VALUE_MAX] = {0};
+   bool log = __system_property_get("debug.radv_xclipse_shlog", v) > 0 && v[0] && v[0] != '0';
+   char k[PROP_VALUE_MAX] = {0};
+   __system_property_get("debug.radv_xclipse_skip", k);
+   uint32_t skip[RADV_XSD_MAX_SKIP];
+   unsigned n = 0;
+   for (const char *c = k; *c && n < RADV_XSD_MAX_SKIP;) {
+      char *end;
+      unsigned long h = strtoul(c, &end, 16);
+      if (end == c) {
+         c++;
+         continue;
+      }
+      skip[n++] = (uint32_t)h;
+      c = end;
+   }
+   char r[PROP_VALUE_MAX] = {0};
+   __system_property_get("debug.radv_xclipse_skiprange", r);
+   char kind[4] = {0};
+   unsigned lo = 0, hi = 0, rw = 0, rh = 0;
+   int got = sscanf(r, "%3s %x-%x %ux%u", kind, &lo, &hi, &rw, &rh);
+   char t[PROP_VALUE_MAX] = {0}, wv[PROP_VALUE_MAX] = {0}, nd[PROP_VALUE_MAX] = {0};
+   __system_property_get("debug.radv_xclipse_nodbt", nd);
+   bool nodbt = nd[0] == '1';
+   if (nodbt != radv_xsd_nodbt)
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[TR] nodbt=%d", nodbt);
+   radv_xsd_nodbt = nodbt;
+   char scp[PROP_VALUE_MAX] = {0};
+   __system_property_get("debug.radv_xclipse_sc", scp);
+   unsigned scv = (unsigned)atoi(scp);
+   if (scv != radv_xsd_sc)
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[TR] sc=%u", scv);
+   radv_xsd_sc = scv;
+   if (scv)
+      radv_xsd_sc_ever = true;
+   char nzl[PROP_VALUE_MAX] = {0};
+   __system_property_get("debug.radv_xclipse_nozlight", nzl);
+   /* "1" = fc044e8b depth off, "s" = fc044e8b depth+stencil off, "L" = fc044e8b log only (no change) */
+   bool nzs = nzl[0] == 's' && !nzl[1];
+   bool nzlog = nzl[0] == 'L' && !nzl[1];
+   uint32_t nozl = ((nzl[0] == '1' || nzs || nzlog) && !nzl[1]) ? 0xfc044e8bu : (uint32_t)strtoul(nzl, NULL, 16);
+   if (nozl != radv_xsd_nozlight || nzs != radv_xsd_nozl_stencil || nzlog != radv_xsd_nozl_logonly) {
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[TR] nozlight=%08x stencil=%d logonly=%d", nozl, nzs, nzlog);
+      radv_xsd_nozl_nlog = 0;
+   }
+   radv_xsd_nozlight = nozl;
+   radv_xsd_nozl_stencil = nzs;
+   radv_xsd_nozl_logonly = nzlog;
+   char fsy[PROP_VALUE_MAX] = {0};
+   __system_property_get("debug.radv_xclipse_fullsync", fsy);
+   bool fullsync = fsy[0] == '1';
+   if (fullsync != radv_xsd_fullsync)
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[TR] fullsync=%d", fullsync);
+   radv_xsd_fullsync = fullsync;
+   char rbv[PROP_VALUE_MAX] = {0};
+   __system_property_get("debug.radv_xclipse_rb", rbv);
+   char rbva[PROP_VALUE_MAX] = {0};
+   __system_property_get("debug.radv_xclipse_rbva", rbva);
+   simple_mtx_lock(&radv_xsd_rb_mtx);
+   radv_xsd_rb_parse_va(rbva);
+   simple_mtx_unlock(&radv_xsd_rb_mtx);
+   radv_xsd_rb_arm(rbv);
+   char rbch[PROP_VALUE_MAX] = {0};
+   __system_property_get("debug.radv_xclipse_rbchain", rbch);
+   radv_xsd_ch_arm(rbch);
+   __system_property_get("debug.radv_xclipse_trace", t);
+   __system_property_get("debug.radv_xclipse_watch", wv);
+   uint32_t trace = t[0] ? (uint32_t)strtoul(t, NULL, 16) : 0;
+   unsigned long long wva = 0, wsize = 0;
+   if (sscanf(wv, "%llx %llx", &wva, &wsize) < 2)
+      wsize = 0x10000;
+   if (!wva)
+      wsize = 0;
+   int rkind = got >= 3 ? (!strcmp(kind, "fs") ? 1 : !strcmp(kind, "cs") ? 2 : 0) : 0;
+   if (got < 5)
+      rw = rh = 0;
+   simple_mtx_lock(&radv_xsd_mtx);
+   bool changed = trace != radv_xsd_trace || wva != radv_xsd_wva || wsize != radv_xsd_wsize || rkind != radv_xsd_rkind || lo != radv_xsd_rlo || hi != radv_xsd_rhi || rw != radv_xsd_rw ||
+                  rh != radv_xsd_rh || log != radv_xsd_log || n != radv_xsd_nskip || memcmp(skip, radv_xsd_skip, n * sizeof(uint32_t));
+   memcpy(radv_xsd_skip, skip, n * sizeof(uint32_t));
+   radv_xsd_nskip = n;
+   radv_xsd_log = log;
+   radv_xsd_rkind = rkind;
+   radv_xsd_rlo = lo;
+   radv_xsd_rhi = hi;
+   radv_xsd_rw = rw;
+   radv_xsd_rh = rh;
+   if (trace != radv_xsd_trace || wva != radv_xsd_wva)
+      radv_xsd_nlog = 0;
+   radv_xsd_trace = trace;
+   radv_xsd_wva = wva;
+   radv_xsd_wsize = wsize;
+   radv_xsd_active = log || n || rkind || trace || wva || radv_xsd_nozlight || radv_xsd_sc_ever;
+   simple_mtx_unlock(&radv_xsd_mtx);
+   if (changed)
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[TR] trace=%08x watch=%llx+%llx", trace, wva, wsize);
+   if (changed)
+      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[SH] shlog=%d skip=[%s] (%u hash(es)) skiprange=[%s] kind=%d %08x-%08x %ux%u",
+                      log, k, n, r, rkind, lo, hi, rw, rh);
+#endif
+}
+
+static bool
+radv_xsd_skipped(uint32_t h)
+{
+   for (unsigned i = 0; i < radv_xsd_nskip; i++)
+      if (radv_xsd_skip[i] == h)
+         return true;
+   return false;
+}
+
+static bool
+radv_xsd_first(uint64_t sig)
+{
+   bool first = true;
+   simple_mtx_lock(&radv_xsd_mtx);
+   for (unsigned i = 0; i < radv_xsd_nseen; i++) {
+      if (radv_xsd_seen[i] == sig) {
+         first = false;
+         break;
+      }
+   }
+   if (first && radv_xsd_nseen < RADV_XSD_SEEN)
+      radv_xsd_seen[radv_xsd_nseen++] = sig;
+   else if (first)
+      first = false;
+   simple_mtx_unlock(&radv_xsd_mtx);
+   return first;
+}
+
+static bool
+radv_xsd_log_slot(void)
+{
+   return p_atomic_inc_return(&radv_xsd_nlog) <= RADV_XSD_MAX_TRACE;
+}
+
+static bool
+radv_xsd_overlaps(uint64_t va, uint64_t size)
+{
+   return radv_xsd_wva && va < radv_xsd_wva + radv_xsd_wsize && radv_xsd_wva < va + MAX2(size, 1);
+}
+
+/* Decodes a GFX10/11 image or buffer resource descriptor. Returns 1 image, 2 buffer, 0 neither. */
+static int
+radv_xsd_decode(const uint32_t *d, uint64_t *va, uint32_t *w, uint32_t *h, uint32_t *fmt, uint32_t *sw)
+{
+   uint32_t type = d[3] >> 28;
+   if (type >= 8) {
+      *va = ((uint64_t)(d[1] & 0xff) << 32 | d[0]) << 8;
+      *w = ((d[1] >> 30) | ((d[2] & 0xfff) << 2)) + 1;
+      *h = ((d[2] >> 14) & 0x3fff) + 1;
+      *fmt = (d[1] >> 20) & 0x1ff;
+      *sw = (d[3] >> 20) & 0x1f;
+      return 1;
+   }
+   if (!(d[0] | d[1] | d[2]))
+      return 0;
+   *va = (uint64_t)(d[1] & 0xffff) << 32 | d[0];
+   *w = d[2]; /* num_records (bytes, or elements for a stride) */
+   *h = (d[1] >> 16) & 0x3fff; /* stride */
+   *fmt = *sw = 0;
+   return 2;
+}
+
+static bool
+radv_xsd_is_store_type(VkDescriptorType t)
+{
+   return t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+          t == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+}
+
+/* Walks the bound sets of a bind point. mode 0: log all resources (trace); mode 1: log storage
+ * resources overlapping the watch range. Returns true when something matched (mode 1). */
+static bool
+radv_xsd_walk_sets(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint bp, int mode, const char *who)
+{
+   struct radv_descriptor_state *ds = radv_get_descriptors_state(cmd_buffer, bp);
+   bool hit = false;
+   u_foreach_bit (si, ds->valid) {
+      struct radv_descriptor_set *set = ds->sets[si];
+      if (!set || !set->header.layout || !set->header.mapped_ptr)
+         continue;
+      const struct radv_descriptor_set_layout *l = set->header.layout;
+      for (unsigned b = 0; b < l->binding_count; b++) {
+         const struct radv_descriptor_set_binding_layout *bl = &l->binding[b];
+         if (mode == 1 && !radv_xsd_is_store_type(bl->type))
+            continue;
+         if (bl->type == VK_DESCRIPTOR_TYPE_SAMPLER || bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+             bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC || bl->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            continue;
+         unsigned n = MIN2(bl->array_size, 16);
+         for (unsigned e = 0; e < n; e++) {
+            const uint32_t *d = (const uint32_t *)((const char *)set->header.mapped_ptr + bl->offset + e * bl->size);
+            if (bl->offset + (e + 1) * bl->size > set->header.size)
+               break;
+            uint64_t va;
+            uint32_t w, h, fmt, sw;
+            int k = radv_xsd_decode(d, &va, &w, &h, &fmt, &sw);
+            if (!k)
+               continue;
+            uint64_t sz = k == 1 ? (uint64_t)w * h * 16 : w;
+            if (mode == 1 && !radv_xsd_overlaps(va, sz))
+               continue;
+            hit = true;
+            if (!radv_xsd_log_slot())
+               return hit;
+            if (k == 1)
+               AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                               "[TR] #%llu %s set%u b%u[%u] type%d IMG va=%llx %ux%u fmt=%u sw=%u",
+                               (unsigned long long)radv_xsd_seq, who, si, b, e, bl->type,
+                               (unsigned long long)va, w, h, fmt, sw);
+            else
+               AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                               "[TR] #%llu %s set%u b%u[%u] type%d BUF va=%llx bytes=%u stride=%u",
+                               (unsigned long long)radv_xsd_seq, who, si, b, e, bl->type,
+                               (unsigned long long)va, w, h);
+         }
+      }
+   }
+   return hit;
+}
+
+static void
+radv_xsd_log_att(const char *who, const char *what, const struct radv_attachment *a)
+{
+   if (!a->iview)
+      return;
+   const struct radv_image *img = a->iview->image;
+   if (!radv_xsd_log_slot())
+      return;
+   AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[TR] #%llu %s %s va=%llx size=%llx %ux%u vkfmt=%d mips=%u layers=%u",
+                   (unsigned long long)radv_xsd_seq, who, what, (unsigned long long)img->bindings[0].addr,
+                   (unsigned long long)img->size, img->vk.extent.width, img->vk.extent.height, img->vk.format,
+                   img->vk.mip_levels, img->vk.array_layers);
+}
+
+static void
+radv_xsd_trace_draw(struct radv_cmd_buffer *cmd_buffer, uint32_t hf, uint32_t hv)
+{
+   char who[48];
+   radv_xsd_seq++;
+   const struct radv_rendering_state *r = &cmd_buffer->state.render;
+   if (radv_xsd_trace && hf == radv_xsd_trace) {
+      snprintf(who, sizeof(who), "TRACE fs=%08x vs=%08x", hf, hv);
+      radv_xsd_walk_sets(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, who);
+      for (unsigned i = 0; i < r->color_att_count; i++)
+         radv_xsd_log_att(who, "writes-color", &r->color_att[i]);
+      radv_xsd_log_att(who, "depth", &r->ds_att);
+      const struct vk_depth_stencil_state *ds = &cmd_buffer->state.dynamic.vk.ds;
+      const struct vk_color_blend_state *cb = &cmd_buffer->state.dynamic.vk.cb;
+      if (radv_xsd_log_slot())
+         AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                         "[TR] #%llu %s STATE depth test=%d write=%d cmp=%d bounds=%d[%g,%g] | stencil test=%d "
+                         "F(fail=%u pass=%u zfail=%u cmp=%u cmask=%02x wmask=%02x ref=%02x) "
+                         "B(fail=%u pass=%u zfail=%u cmp=%u cmask=%02x wmask=%02x ref=%02x) | ds htile=%d layout=%d",
+                         (unsigned long long)radv_xsd_seq, who, ds->depth.test_enable, ds->depth.write_enable,
+                         ds->depth.compare_op, ds->depth.bounds_test.enable, ds->depth.bounds_test.min,
+                         ds->depth.bounds_test.max, ds->stencil.test_enable, ds->stencil.front.op.fail,
+                         ds->stencil.front.op.pass, ds->stencil.front.op.depth_fail, ds->stencil.front.op.compare,
+                         ds->stencil.front.compare_mask, ds->stencil.front.write_mask, ds->stencil.front.reference,
+                         ds->stencil.back.op.fail, ds->stencil.back.op.pass, ds->stencil.back.op.depth_fail,
+                         ds->stencil.back.op.compare, ds->stencil.back.compare_mask, ds->stencil.back.write_mask,
+                         ds->stencil.back.reference,
+                         r->ds_att.iview ? (int)radv_image_has_htile(r->ds_att.iview->image) : -1,
+                         r->ds_att.iview ? (int)r->ds_att.layout : -1);
+      for (unsigned i = 0; i < r->color_att_count && i < 4; i++)
+         if (radv_xsd_log_slot())
+            AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                            "[TR] #%llu %s BLEND rt%u enable=%d src=%u dst=%u op=%d srcA=%u dstA=%u opA=%d wmask=%x",
+                            (unsigned long long)radv_xsd_seq, who, i, cb->attachments[i].blend_enable,
+                            cb->attachments[i].src_color_blend_factor, cb->attachments[i].dst_color_blend_factor,
+                            cb->attachments[i].color_blend_op, cb->attachments[i].src_alpha_blend_factor,
+                            cb->attachments[i].dst_alpha_blend_factor, cb->attachments[i].alpha_blend_op,
+                            cb->attachments[i].write_mask);
+   }
+   if (radv_xsd_wva) {
+      snprintf(who, sizeof(who), "WRITE draw fs=%08x vs=%08x", hf, hv);
+      for (unsigned i = 0; i < r->color_att_count; i++) {
+         const struct radv_attachment *a = &r->color_att[i];
+         if (a->iview && radv_xsd_overlaps(a->iview->image->bindings[0].addr, a->iview->image->size))
+            radv_xsd_log_att(who, "color", a);
+      }
+      const struct radv_attachment *z = &r->ds_att;
+      if (z->iview && radv_xsd_overlaps(z->iview->image->bindings[0].addr, z->iview->image->size))
+         radv_xsd_log_att(who, "depth", z);
+      radv_xsd_walk_sets(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, 1, who);
+   }
+}
+
+static void
+radv_xsd_trace_dispatch(struct radv_cmd_buffer *cmd_buffer, uint32_t h, const uint32_t blocks[3])
+{
+   char who[64];
+   radv_xsd_seq++;
+   if (radv_xsd_wva) {
+      snprintf(who, sizeof(who), "WRITE dispatch cs=%08x grid=%ux%ux%u", h, blocks[0], blocks[1], blocks[2]);
+      radv_xsd_walk_sets(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, 1, who);
+   }
+}
+
+void
+radv_xsd_note_image_write(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *img, const char *what,
+                          uint64_t src_va)
+{
+   (void)cmd_buffer;
+   if (likely(!radv_xsd_wva) || !img)
+      return;
+   radv_xsd_seq++;
+   if (!radv_xsd_overlaps(img->bindings[0].addr, img->size) || !radv_xsd_log_slot())
+      return;
+   AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[TR] #%llu WRITE %s dst va=%llx size=%llx %ux%u vkfmt=%d src va=%llx",
+                   (unsigned long long)radv_xsd_seq, what, (unsigned long long)img->bindings[0].addr,
+                   (unsigned long long)img->size, img->vk.extent.width, img->vk.extent.height, img->vk.format,
+                   (unsigned long long)src_va);
+}
+
+/* True: skip this dispatch. */
+static bool
+radv_xsd_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *cs, const uint32_t blocks[3],
+                  bool indirect)
+{
+   uint32_t h = radv_xsd_h32(cs);
+   if (radv_xsd_wva)
+      radv_xsd_trace_dispatch(cmd_buffer, h, blocks);
+   if (radv_xsd_log && cs) {
+      uint64_t sig = (uint64_t)h << 32 ^ (uint64_t)blocks[0] * 0x9e3779b1u ^ (uint64_t)blocks[1] << 16 ^ blocks[2] ^
+                     (indirect ? 1ull << 31 : 0);
+      if (radv_xsd_first(sig))
+         AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                         "[SH] CS h=%08x grid=%ux%ux%u%s wg=%ux%ux%u w%u vgpr=%u sgpr=%u lds=%u code=%u",
+                         h, blocks[0], blocks[1], blocks[2], indirect ? "(indirect)" : "", cs->info.cs.block_size[0],
+                         cs->info.cs.block_size[1], cs->info.cs.block_size[2], cs->info.wave_size, cs->config.num_vgprs,
+                         cs->config.num_sgprs, cs->config.lds_size, cs->code_size);
+   }
+   if (cs && radv_xsd_rkind == 2 && h >= radv_xsd_rlo && h <= radv_xsd_rhi)
+      return true;
+   return cs && radv_xsd_nskip && radv_xsd_skipped(h);
+}
+
+/* True: skip this draw. */
+static bool
+radv_xsd_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info)
+{
+   const struct radv_shader *fs = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
+   const struct radv_shader *vs = cmd_buffer->state.shaders[MESA_SHADER_VERTEX];
+   if (!vs)
+      vs = cmd_buffer->state.shaders[MESA_SHADER_MESH];
+   uint32_t hf = radv_xsd_h32(fs), hv = radv_xsd_h32(vs);
+   if (radv_xsd_nozlight)
+      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_DEPTH_STENCIL_STATE;
+   if (radv_xsd_sc_ever)
+      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SCISSOR_STATE | RADV_CMD_DIRTY_MSAA_STATE;
+   if (radv_xsd_trace || radv_xsd_wva)
+      radv_xsd_trace_draw(cmd_buffer, hf, hv);
+   if (radv_xsd_log) {
+      const VkRect2D *a = &cmd_buffer->state.render.area;
+      uint64_t sig = (uint64_t)hf << 32 ^ (uint64_t)hv * 0x9e3779b1u ^ (uint64_t)a->extent.width << 12 ^
+                     a->extent.height ^ 1ull << 63;
+      if (radv_xsd_first(sig))
+         AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                         "[SH] DRAW fs=%08x vs=%08x area=%ux%u+%d+%d fs_vgpr=%u fs_code=%u count=%u inst=%u %s%s", hf, hv,
+                         a->extent.width, a->extent.height, a->offset.x, a->offset.y,
+                         fs ? fs->config.num_vgprs : 0, fs ? fs->code_size : 0, info->count, info->instance_count,
+                         info->indexed ? "indexed" : "", info->indirect_va ? " indirect" : "");
+   }
+   if (fs && radv_xsd_rkind == 1 && hf >= radv_xsd_rlo && hf <= radv_xsd_rhi) {
+      const VkRect2D *a = &cmd_buffer->state.render.area;
+      if (!radv_xsd_rw || (a->extent.width == radv_xsd_rw && a->extent.height == radv_xsd_rh))
+         return true;
+   }
+   return fs && radv_xsd_nskip && radv_xsd_skipped(hf);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo *pBeginInfo)
 {
@@ -8642,6 +9444,19 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
    VkResult result = VK_SUCCESS;
 
    vk_command_buffer_begin(&cmd_buffer->vk, pBeginInfo);
+   radv_xsd_reload();
+   radv_xsd_rb_flush();
+   if (unlikely(radv_xsd_ch_cmd == cmd_buffer)) {
+      /* The chain's command buffer is re-recorded: that frame ended before <end fs>. */
+      simple_mtx_lock(&radv_xsd_rb_mtx);
+      if (radv_xsd_ch_cmd == cmd_buffer) {
+         AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[RB] chain f%u ended at cmdbuf reuse after %u draws",
+                         radv_xsd_ch_frame, radv_xsd_ch_idx);
+         radv_xsd_ch_cmd = NULL;
+         radv_xsd_ch_frame++;
+      }
+      simple_mtx_unlock(&radv_xsd_rb_mtx);
+   }
 
    if (cmd_buffer->qf == RADV_QUEUE_SPARSE)
       return result;
@@ -13869,10 +14684,46 @@ radv_emit_depth_stencil_state(struct radv_cmd_buffer *cmd_buffer)
    struct vk_depth_stencil_state ds;
 
    radv_get_optimized_ds_state(cmd_buffer, &ds);
+   if (radv_xsd_nozlight) {
+      const struct radv_shader *xvs = cmd_buffer->state.shaders[MESA_SHADER_VERTEX];
+      if (radv_xsd_h32(xvs) == radv_xsd_nozlight) {
+         if (radv_xsd_nozl_nlog < 40) {
+            radv_xsd_nozl_nlog++;
+            const struct radv_shader *xfs = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
+            AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM",
+                            "[TR] nzl fs=%08x z=%d zw=%d zf=%d dbt=%d st=%d f(cmp=%d fail=%d pass=%d zf=%d) "
+                            "b(cmp=%d fail=%d pass=%d zf=%d) vp=%.1f,%.1f %.1fx%.1f z=%.3f..%.3f sc=%d,%d %ux%u "
+                            "cull=%u ff=%u rt=%ux%u",
+                            radv_xsd_h32(xfs), ds.depth.test_enable, ds.depth.write_enable, ds.depth.compare_op,
+                            ds.depth.bounds_test.enable, ds.stencil.test_enable, ds.stencil.front.op.compare,
+                            ds.stencil.front.op.fail, ds.stencil.front.op.pass, ds.stencil.front.op.depth_fail,
+                            ds.stencil.back.op.compare, ds.stencil.back.op.fail, ds.stencil.back.op.pass,
+                            ds.stencil.back.op.depth_fail,
+                            cmd_buffer->state.dynamic.vk.vp.viewports[0].x, cmd_buffer->state.dynamic.vk.vp.viewports[0].y,
+                            cmd_buffer->state.dynamic.vk.vp.viewports[0].width,
+                            cmd_buffer->state.dynamic.vk.vp.viewports[0].height,
+                            cmd_buffer->state.dynamic.vk.vp.viewports[0].minDepth,
+                            cmd_buffer->state.dynamic.vk.vp.viewports[0].maxDepth,
+                            cmd_buffer->state.dynamic.vk.vp.scissors[0].offset.x,
+                            cmd_buffer->state.dynamic.vk.vp.scissors[0].offset.y,
+                            cmd_buffer->state.dynamic.vk.vp.scissors[0].extent.width,
+                            cmd_buffer->state.dynamic.vk.vp.scissors[0].extent.height,
+                            (unsigned)cmd_buffer->state.dynamic.vk.rs.cull_mode,
+                            (unsigned)cmd_buffer->state.dynamic.vk.rs.front_face,
+                            render->area.extent.width, render->area.extent.height);
+         }
+         if (!radv_xsd_nozl_logonly) {
+            ds.depth.test_enable = false;
+            ds.depth.bounds_test.enable = false;
+            if (radv_xsd_nozl_stencil)
+               ds.stencil.test_enable = false;
+         }
+      }
+   }
 
    const uint32_t db_depth_control =
       S_028800_Z_ENABLE(ds.depth.test_enable) | S_028800_Z_WRITE_ENABLE(ds.depth.write_enable) |
-      S_028800_ZFUNC(ds.depth.compare_op) | S_028800_DEPTH_BOUNDS_ENABLE(ds.depth.bounds_test.enable) |
+      S_028800_ZFUNC(ds.depth.compare_op) | S_028800_DEPTH_BOUNDS_ENABLE(ds.depth.bounds_test.enable && !radv_xsd_nodbt) |
       S_028800_STENCIL_ENABLE(ds.stencil.test_enable) | S_028800_BACKFACE_ENABLE(ds.stencil.test_enable) |
       S_028800_STENCILFUNC(ds.stencil.front.op.compare) | S_028800_STENCILFUNC_BF(ds.stencil.back.op.compare);
 
@@ -14297,8 +15148,7 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
       gfx12_opt_set_context_reg(R_028BE0_PA_SC_AA_CONFIG, AC_TRACKED_PA_SC_AA_CONFIG, pa_sc_aa_config);
       gfx12_opt_set_context_reg(
          R_028A48_PA_SC_MODE_CNTL_0, AC_TRACKED_PA_SC_MODE_CNTL_0,
-         S_028A48_ALTERNATE_RBS_PER_TILE(pdev->info.gfx_level >= GFX9 &&
-                                         !ac_xclipse_chip_info(&pdev->info)->no_alternate_rbs) | S_028A48_VPORT_SCISSOR_ENABLE(1) |
+         S_028A48_ALTERNATE_RBS_PER_TILE(pdev->info.gfx_level >= GFX9 && !ac_xclipse_chip_info(&pdev->info)->no_alternate_rbs && radv_xsd_sc != 2) | S_028A48_VPORT_SCISSOR_ENABLE(radv_xsd_sc != 3) |
             S_028A48_LINE_STIPPLE_ENABLE(d->vk.rs.line.stipple.enable) | S_028A48_MSAA_ENABLE(msaa_enable));
       gfx12_opt_set_context_reg(R_02807C_DB_ALPHA_TO_MASK, AC_TRACKED_DB_ALPHA_TO_MASK, db_alpha_to_mask);
       gfx12_opt_set_context_reg(R_028C5C_PA_SC_SAMPLE_PROPERTIES, AC_TRACKED_PA_SC_SAMPLE_PROPERTIES,
@@ -14314,8 +15164,7 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
       gfx11_opt_set_context_reg(R_028BE0_PA_SC_AA_CONFIG, AC_TRACKED_PA_SC_AA_CONFIG, pa_sc_aa_config);
       gfx11_opt_set_context_reg(
          R_028A48_PA_SC_MODE_CNTL_0, AC_TRACKED_PA_SC_MODE_CNTL_0,
-         S_028A48_ALTERNATE_RBS_PER_TILE(pdev->info.gfx_level >= GFX9 &&
-                                         !ac_xclipse_chip_info(&pdev->info)->no_alternate_rbs) | S_028A48_VPORT_SCISSOR_ENABLE(1) |
+         S_028A48_ALTERNATE_RBS_PER_TILE(pdev->info.gfx_level >= GFX9 && !ac_xclipse_chip_info(&pdev->info)->no_alternate_rbs && radv_xsd_sc != 2) | S_028A48_VPORT_SCISSOR_ENABLE(radv_xsd_sc != 3) |
             S_028A48_LINE_STIPPLE_ENABLE(d->vk.rs.line.stipple.enable) | S_028A48_MSAA_ENABLE(msaa_enable));
       gfx11_opt_set_context_reg(R_028B70_DB_ALPHA_TO_MASK, AC_TRACKED_DB_ALPHA_TO_MASK, db_alpha_to_mask);
       gfx11_opt_set_context_reg(R_028804_DB_EQAA, AC_TRACKED_DB_EQAA, db_eqaa);
@@ -14330,8 +15179,7 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
       radeon_opt_set_context_reg(R_028BE0_PA_SC_AA_CONFIG, AC_TRACKED_PA_SC_AA_CONFIG, pa_sc_aa_config);
       radeon_opt_set_context_reg(
          R_028A48_PA_SC_MODE_CNTL_0, AC_TRACKED_PA_SC_MODE_CNTL_0,
-         S_028A48_ALTERNATE_RBS_PER_TILE(pdev->info.gfx_level >= GFX9 &&
-                                         !ac_xclipse_chip_info(&pdev->info)->no_alternate_rbs) | S_028A48_VPORT_SCISSOR_ENABLE(1) |
+         S_028A48_ALTERNATE_RBS_PER_TILE(pdev->info.gfx_level >= GFX9 && !ac_xclipse_chip_info(&pdev->info)->no_alternate_rbs && radv_xsd_sc != 2) | S_028A48_VPORT_SCISSOR_ENABLE(radv_xsd_sc != 3) |
             S_028A48_LINE_STIPPLE_ENABLE(d->vk.rs.line.stipple.enable) | S_028A48_MSAA_ENABLE(msaa_enable));
       radeon_opt_set_context_reg(R_028B70_DB_ALPHA_TO_MASK, AC_TRACKED_DB_ALPHA_TO_MASK, db_alpha_to_mask);
       radeon_opt_set_context_reg(R_028804_DB_EQAA, AC_TRACKED_DB_EQAA, db_eqaa);
@@ -14940,6 +15788,9 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
+   if (unlikely(radv_xsd_active) && radv_xsd_draw(cmd_buffer, info))
+      return false;
+
    if (unlikely(cmd_buffer->xprof_pass))
       radv_xprof_draw_slow(cmd_buffer, drawCount);
 
@@ -15188,6 +16039,10 @@ radv_after_draw(struct radv_cmd_buffer *cmd_buffer)
 
    if (device->debug_after_draw)
       radv_cmd_buffer_debug_after_draw(cmd_buffer, AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS);
+   if (radv_xsd_fullsync)
+      radv_xsd_fullsync_after(cmd_buffer, AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS);
+   if (unlikely(radv_xsd_rb_on))
+      radv_xsd_rb_after_draw(cmd_buffer);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -16520,6 +17375,8 @@ radv_after_dispatch(struct radv_cmd_buffer *cmd_buffer)
 
    if (device->debug_after_draw)
       radv_cmd_buffer_debug_after_draw(cmd_buffer, AC_BARRIER_SYNC_CS);
+   if (radv_xsd_fullsync)
+      radv_xsd_fullsync_after(cmd_buffer, AC_BARRIER_SYNC_CS);
 }
 
 void
@@ -16528,6 +17385,9 @@ radv_compute_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_disp
    struct radv_compute_pipeline *compute_pipeline = cmd_buffer->state.compute_pipeline;
    const struct radv_shader *compute_shader = cmd_buffer->state.shaders[MESA_SHADER_COMPUTE];
    struct radv_dispatch_params params;
+
+   if (unlikely(radv_xsd_active) && radv_xsd_dispatch(cmd_buffer, compute_shader, info->blocks, info->indirect_va != 0))
+      return;
 
    radv_get_dispatch_params(cmd_buffer, compute_shader, info, &params);
 
@@ -16596,6 +17456,8 @@ radv_after_trace_rays(struct radv_cmd_buffer *cmd_buffer)
 
    if (device->debug_after_draw)
       radv_cmd_buffer_debug_after_draw(cmd_buffer, AC_BARRIER_SYNC_CS);
+   if (radv_xsd_fullsync)
+      radv_xsd_fullsync_after(cmd_buffer, AC_BARRIER_SYNC_CS);
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -415,7 +415,7 @@ public:
 
    Result v_mul_u32(Definition dst, Op op1, Op op2)
    {
-      if (program->gfx_level >= GFX9)
+      if (program->gfx_level >= GFX9 && !program->dev.xclipse_no_mad16)
          return vop3(aco_opcode::p_v_mad_u32, dst, op1, op2, Operand::c32(0));
       else
          return vop3(aco_opcode::v_mul_lo_u32, dst, op1, op2);

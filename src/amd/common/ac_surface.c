@@ -20,6 +20,11 @@
 #include "util/u_math.h"
 
 #include <inttypes.h>
+#include "util/detect_os.h"
+#if DETECT_OS_ANDROID
+#include <sys/system_properties.h>
+#include <android/log.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -1494,6 +1499,55 @@ static bool get_display_flag(const struct ac_surf_config *config, const struct r
  * It's worth verifying whether this happens in practice, and if it doesn't, we may need to
  * make surf_index more random instead of monotonically increasing.
  */
+/* Xclipse: RADV_XCLIPSE_SWZ / debug.radv_xclipse_swz 0 turns off the per-image pipe/bank XOR
+ * ("tile swizzle") on colour surfaces. Testing whether the CB and the texture unit agree on it: a
+ * mismatch swaps 8 KB pieces of every 64 KB tile (32x64 px at 4 bytes), the checker in Bloodborne's
+ * lighting. Read once. */
+static bool xclipse_tile_swizzle_off(const struct radeon_info *info)
+{
+   static int off = -1;
+   if (info->xclipse_model == AC_XCLIPSE_NONE)
+      return false;
+   if (off < 0) {
+      const char *e = getenv("RADV_XCLIPSE_SWZ");
+      int v = e && e[0] ? atoi(e) : -1;
+#if DETECT_OS_ANDROID
+      if (v < 0) {
+         char b[PROP_VALUE_MAX] = {0};
+         if (__system_property_get("debug.radv_xclipse_swz", b) > 0 && b[0])
+            v = atoi(b);
+      }
+      __android_log_print(ANDROID_LOG_INFO, "RADV_ARM", "[ARM] swz=%d -> tile swizzle %s", v,
+                          v == 0 ? "OFF" : "on (default)");
+#endif
+      off = v == 0;
+   }
+   return off;
+}
+
+/* Xclipse test knob RADV_XCLIPSE_SWMODE / debug.radv_xclipse_swmode: 1 = no XOR swizzle modes,
+ * 2 = no 64 KB/256 KB blocks (4 KB modes), 3 = linear only. Read once (image creation). */
+static int xclipse_swmode_knob(const struct radeon_info *info)
+{
+   static int knob = -2;
+   if (info->xclipse_model == AC_XCLIPSE_NONE)
+      return 0;
+   if (knob == -2) {
+      const char *e = getenv("RADV_XCLIPSE_SWMODE");
+      int v = e && e[0] ? atoi(e) : 0;
+#if DETECT_OS_ANDROID
+      if (!v) {
+         char b[PROP_VALUE_MAX] = {0};
+         if (__system_property_get("debug.radv_xclipse_swmode", b) > 0 && b[0])
+            v = atoi(b);
+      }
+      __android_log_print(ANDROID_LOG_INFO, "RADV_ARM", "[ARM] swmode=%d", v);
+#endif
+      knob = v;
+   }
+   return knob;
+}
+
 static bool use_tile_swizzle(const struct ac_surf_config *config, const struct radeon_surf *surf,
                              bool fmask)
 {
@@ -2432,6 +2486,40 @@ static int gfx9_get_preferred_swizzle_mode(struct ac_addrlib *addrlib, const str
          sin.noXor = 1;
    }
 
+   const int swknob = xclipse_swmode_knob(info);
+   if ((swknob == 4 || swknob == 5) && !(surf->flags & RADEON_SURF_PRT) && !is_fmask && (in->flags.depth || in->flags.stencil)) {
+      /* 4: depth/stencil 4KB blocks (colour keeps the default); 5: that plus linear colour (3). */
+      sin.forbiddenBlock.macroThin64KB = 1;
+      sin.forbiddenBlock.macroThick64KB = 1;
+      sin.forbiddenBlock.gfx11.thin256KB = 1;
+      sin.forbiddenBlock.gfx11.thick256KB = 1;
+   }
+   if (!(surf->flags & RADEON_SURF_PRT) && !is_fmask && !in->flags.depth && !in->flags.stencil) {
+      switch (swknob) {
+      case 1:
+         sin.noXor = 1;
+         break;
+      case 2:
+         sin.forbiddenBlock.macroThin64KB = 1;
+         sin.forbiddenBlock.macroThick64KB = 1;
+         sin.forbiddenBlock.gfx11.thin256KB = 1;
+         sin.forbiddenBlock.gfx11.thick256KB = 1;
+         break;
+      case 3:
+      case 5:
+         sin.forbiddenBlock.macroThin4KB = 1;
+         sin.forbiddenBlock.macroThick4KB = 1;
+         sin.forbiddenBlock.macroThin64KB = 1;
+         sin.forbiddenBlock.macroThick64KB = 1;
+         sin.forbiddenBlock.gfx11.thin256KB = 1;
+         sin.forbiddenBlock.gfx11.thick256KB = 1;
+         sin.forbiddenBlock.linear = 0;
+         break;
+      default:
+         break;
+      }
+   }
+
    ret = Addr2GetPreferredSurfaceSetting(addrlib->handle, &sin, &sout);
    if (ret != ADDR_OK)
       return ret;
@@ -2808,7 +2896,7 @@ static int gfx9_compute_miptree(struct ac_addrlib *addrlib, const struct radeon_
        * All *_X and *_T modes can use the swizzle.
        */
       if (in->swizzleMode >= ADDR_SW_64KB_Z_T && !out.mipChainInTail &&
-          use_tile_swizzle(config, surf, false)) {
+          use_tile_swizzle(config, surf, false) && !xclipse_tile_swizzle_off(info)) {
          ADDR2_COMPUTE_PIPEBANKXOR_INPUT xin = {0};
          ADDR2_COMPUTE_PIPEBANKXOR_OUTPUT xout = {0};
 

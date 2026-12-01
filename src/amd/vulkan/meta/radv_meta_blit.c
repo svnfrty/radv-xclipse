@@ -531,6 +531,7 @@ radv_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pBlitI
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(radv_image, src_image, pBlitImageInfo->srcImage);
    VK_FROM_HANDLE(radv_image, dst_image, pBlitImageInfo->dstImage);
+   radv_xsd_note_image_write(cmd_buffer, dst_image, "BlitImage", src_image->bindings[0].addr);
 
    radv_suspend_conditional_rendering(cmd_buffer);
 
