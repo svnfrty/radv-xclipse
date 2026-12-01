@@ -230,7 +230,8 @@ static const struct ac_xclipse_chip ac_xclipse_chips[AC_XCLIPSE_MODEL_COUNT] = {
     * register shadowing, now off on every Xclipse (see has_kernelq_reg_shadowing). The 950's BVH
     * build hang predates that and is untested since. */
    [AC_XCLIPSE_950]     = {"950",     "GALILEO",       true,  true,  true,   true,  false, false},
-   [AC_XCLIPSE_960]     = {"960",     "JUNO",          true,  true,  true,   true,  false, false},
+   [AC_XCLIPSE_960]     = {"960",     "JUNO",          true,  true,  true,   true,  false, false,
+                           .no_alternate_rbs = true},
    /* The 550 is the 540 one generation on: no RT (its vendor driver exposes none), and like the
     * other TITAN-map chips no CP DMA prefetch. */
    [AC_XCLIPSE_550]     = {"550",     "TRITON",        true,  false, true,   true,  false, false},

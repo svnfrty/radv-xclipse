@@ -282,6 +282,9 @@ struct ac_xclipse_chip {
    bool submit_pacing;      /* hold back uncapped GFX work so the Android UI stays responsive */
    bool unstable;           /* refused (apps get the vendor driver) unless MESA_XCLIPSE_UNSTABLE=1 */
    struct ac_xclipse_pbb pbb;
+   bool no_alternate_rbs;   /* PA_SC_MODE_CNTL_0.ALTERNATE_RBS_PER_TILE must stay 0: with it set, the
+                             * viewport scissor is not applied correctly in the screen tiles of
+                             * alternating RBs, and draws write far outside a small scissor. */
 };
 
 struct radeon_info {
