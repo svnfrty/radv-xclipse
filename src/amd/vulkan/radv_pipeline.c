@@ -377,6 +377,9 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
     */
    NIR_PASS(_, stage->nir, radv_nir_lower_descriptors, compiler_info, stage);
 
+   if (compiler_info->key.xclipse_filter3d)
+      NIR_PASS(_, stage->nir, radv_nir_lower_xclipse_filter, compiler_info);
+
    NIR_PASS(_, stage->nir, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &gfx_level);
 
    nir_move_options sink_opts = nir_move_const_undef | nir_move_copies | nir_dont_move_byte_word_vecs;

@@ -394,6 +394,20 @@ ac_xclipse_texture_filter_opt(void)
    return knob < 0 || knob == 1 ? 0x1f : (unsigned)knob & 0x1f;
 }
 
+/* RADV_XCLIPSE_FILTER3D / debug.radv_xclipse_filter3d: filter single-level 3D textures of the
+ * formats the texture unit samples as nearest in the shader (radv_nir_lower_xclipse_filter.c).
+ * On by default; 0 = hardware sampling only. Read once per process. */
+bool
+ac_xclipse_filter3d(void)
+{
+   static int knob = -2;
+   if (knob == -2) {
+      const char *src;
+      knob = xclipse_knob_int("RADV_XCLIPSE_FILTER3D", "debug.radv_xclipse_filter3d", &src);
+   }
+   return knob != 0;
+}
+
 int
 ac_xclipse_gs_cu_en(void)
 {

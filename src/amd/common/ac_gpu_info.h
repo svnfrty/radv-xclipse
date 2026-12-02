@@ -602,6 +602,7 @@ bool ac_xclipse_legacy_sync(const struct radeon_info *info);
 #define AC_XCLIPSE_SPI11_PS_LDS_GROUP 0x2
 unsigned ac_xclipse_spi11(const struct radeon_info *info);
 int ac_xclipse_gs_cu_en(void);
+bool ac_xclipse_filter3d(void);
 unsigned ac_xclipse_texture_filter_opt(void);
 int ac_get_gs_table_depth(enum amd_gfx_level gfx_level, enum radeon_family family);
 void ac_get_raster_config(const struct radeon_info *info, uint32_t *raster_config_p,

@@ -606,7 +606,10 @@ struct radv_compiler_info {
       uint32_t gfx10_descriptor_alias_robust : 1;
       uint32_t nir_debug_info : 1;
       uint32_t use_elf : 1;
-      uint32_t padding : 24;
+      /* Xclipse: filter single-level 3D textures of nearest-only formats in the shader
+       * (radv_nir_lower_xclipse_filter.c, debug.radv_xclipse_filter3d). */
+      uint32_t xclipse_filter3d : 1;
+      uint32_t padding : 23;
 
       int32_t force_aniso;
 
