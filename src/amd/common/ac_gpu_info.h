@@ -605,6 +605,7 @@ bool ac_xclipse_fmask(const struct radeon_info *info);
 #define AC_XCLIPSE_SPI11_PS_LDS_GROUP 0x2
 unsigned ac_xclipse_spi11(const struct radeon_info *info);
 int ac_xclipse_gs_cu_en(void);
+bool ac_xclipse_fmtlog(void);
 unsigned ac_xclipse_texture_filter_opt(void);
 bool ac_xclipse_filter3d(void);
 /* debug.radv_xclipse_kill: bisect mask that switches off Xclipse codegen/texture deviations. */
