@@ -408,6 +408,22 @@ ac_xclipse_filter3d(void)
    return knob != 0;
 }
 
+/* RADV_XCLIPSE_FMTLOG / debug.radv_xclipse_fmtlog 1: log to logcat tag RADV_BAND each distinct
+ * colour target setup with the bound fragment shader (format, size, CB_COLOR_INFO/ATTRIB, export
+ * format, RB+ downconvert and blend optimisation), every 3D, 128-bit or 16/32-wide image view and
+ * each distinct sampler filter setup. Found the nearest-sampled RGBA32F colour LUT of Bloodborne.
+ * Read once per process. */
+bool
+ac_xclipse_fmtlog(void)
+{
+   static int knob = -2;
+   if (knob == -2) {
+      const char *src;
+      knob = xclipse_knob_int("RADV_XCLIPSE_FMTLOG", "debug.radv_xclipse_fmtlog", &src);
+   }
+   return knob > 0;
+}
+
 int
 ac_xclipse_gs_cu_en(void)
 {

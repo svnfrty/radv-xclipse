@@ -9,6 +9,11 @@
  */
 
 #include "vk_log.h"
+#include "ac_gpu_info.h"
+#include "util/simple_mtx.h"
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 #include "ac_descriptors.h"
 
@@ -322,6 +327,32 @@ radv_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo, con
       radv_destroy_sampler(device, pAllocator, sampler);
       return result;
    }
+
+#ifdef __ANDROID__
+   /* debug.radv_xclipse_fmtlog: each distinct sampler filter setup once. */
+   if (ac_xclipse_fmtlog()) {
+      static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+      static uint32_t seen[256];
+      static unsigned num_seen;
+      const VkSamplerCreateInfo *c = pCreateInfo;
+      const uint32_t key = c->magFilter | c->minFilter << 2 | c->mipmapMode << 4 | c->addressModeU << 6 |
+                           c->addressModeV << 9 | c->addressModeW << 12 | c->unnormalizedCoordinates << 15 |
+                           c->compareEnable << 16 | c->anisotropyEnable << 17;
+      bool found = false;
+      simple_mtx_lock(&lock);
+      for (unsigned j = 0; j < num_seen && !found; j++)
+         found = seen[j] == key;
+      if (!found && num_seen < ARRAY_SIZE(seen))
+         seen[num_seen++] = key;
+      simple_mtx_unlock(&lock);
+      if (!found)
+         __android_log_print(ANDROID_LOG_INFO, "RADV_BAND",
+                             "sampler mag=%d min=%d mip=%d addr=%d,%d,%d unnorm=%d cmp=%d aniso=%d(%.0f) lod=%.1f..%.1f",
+                             c->magFilter, c->minFilter, c->mipmapMode, c->addressModeU, c->addressModeV,
+                             c->addressModeW, c->unnormalizedCoordinates, c->compareEnable, c->anisotropyEnable,
+                             c->maxAnisotropy, c->minLod, c->maxLod);
+   }
+#endif
 
    *pSampler = radv_sampler_to_handle(sampler);
 

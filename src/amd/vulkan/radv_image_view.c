@@ -9,6 +9,11 @@
  */
 
 #include "vk_log.h"
+#include "ac_gpu_info.h"
+#include "util/simple_mtx.h"
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 #include "tools/radv_debug.h"
 #include "radv_buffer.h"
@@ -804,6 +809,20 @@ radv_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    radv_image_view_init(view, device, pCreateInfo, &(struct radv_image_view_extra_create_info){.from_client = true});
+
+#ifdef __ANDROID__
+   /* debug.radv_xclipse_fmtlog: 3D, 128-bit and LUT-shaped (16 or 32 wide) views. */
+   if (ac_xclipse_fmtlog()) {
+      const struct radv_image *img = view->image;
+      if (pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_3D || vk_format_get_blocksize(pCreateInfo->format) == 16 ||
+          img->vk.extent.width == 16 || img->vk.extent.width == 32)
+         __android_log_print(ANDROID_LOG_INFO, "RADV_BAND",
+                             "view type=%d fmt=%d image type=%d fmt=%d %ux%ux%u mips=%u usage=0x%x va=%llx",
+                             pCreateInfo->viewType, pCreateInfo->format, img->vk.image_type, img->vk.format,
+                             img->vk.extent.width, img->vk.extent.height, img->vk.extent.depth, img->vk.mip_levels,
+                             (unsigned)img->vk.usage, (unsigned long long)img->bindings[0].addr);
+   }
+#endif
 
    *pView = radv_image_view_to_handle(view);
 

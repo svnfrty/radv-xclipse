@@ -12,6 +12,10 @@
 #include "radv_cmd_buffer.h"
 #include "meta/radv_meta.h"
 #include "radv_logcat.h"
+#include "util/simple_mtx.h"
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #include "ac_xclipse_log.h"
 #include "util/os_time.h"
 #include "vk_enum_to_str.h"
@@ -3550,6 +3554,47 @@ radv_emit_ray_tracing_prefetch(struct radv_cmd_buffer *cmd_buffer)
    state->prefetch_L2_mask &= ~mask;
 }
 
+#ifdef __ANDROID__
+/* debug.radv_xclipse_fmtlog: each distinct colour target setup once, logcat tag RADV_BAND. */
+static void
+radv_xclipse_fmt_log(struct radv_cmd_buffer *cmd_buffer, unsigned downconvert, unsigned epsilon, unsigned control)
+{
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   static uint64_t seen[2048];
+   static unsigned num_seen;
+   const struct radv_rendering_state *render = &cmd_buffer->state.render;
+   const uint32_t col_format = cmd_buffer->state.spi_shader_col_format;
+   const struct radv_shader *fs = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
+   const uint32_t hf = fs ? ((uint32_t)fs->hash[0] << 24 | (uint32_t)fs->hash[1] << 16 | (uint32_t)fs->hash[2] << 8 |
+                             fs->hash[3])
+                          : 0;
+
+   for (unsigned i = 0; i < render->color_att_count; i++) {
+      const struct radv_color_buffer_info *cb = &render->color_att[i].cb;
+      if (!render->color_att[i].iview)
+         continue;
+      const uint64_t key = ((uint64_t)render->color_att[i].format << 40) ^ ((uint64_t)cb->ac.cb_color_info << 8) ^
+                           ((uint64_t)((col_format >> (4 * i)) & 0xf) << 4) ^ ((downconvert >> (4 * i)) & 0xf) ^
+                           ((uint64_t)i << 60) ^ ((uint64_t)hf << 20);
+      simple_mtx_lock(&lock);
+      bool found = false;
+      for (unsigned j = 0; j < num_seen && !found; j++)
+         found = seen[j] == key;
+      if (!found && num_seen < ARRAY_SIZE(seen))
+         seen[num_seen++] = key;
+      simple_mtx_unlock(&lock);
+      if (found)
+         continue;
+      __android_log_print(ANDROID_LOG_INFO, "RADV_BAND",
+                          "fs=%08x mrt%u vkfmt=%d %ux%u cb_info=0x%08x cb_attrib=0x%08x col_fmt=%u downconv=%u "
+                          "eps=0x%08x ctl=0x%08x",
+                          hf, i, render->color_att[i].format, render->color_att[i].iview->extent.width,
+                          render->color_att[i].iview->extent.height, cb->ac.cb_color_info, cb->ac.cb_color_attrib,
+                          (col_format >> (4 * i)) & 0xf, (downconvert >> (4 * i)) & 0xf, epsilon, control);
+   }
+}
+#endif
+
 static void
 radv_emit_rbplus_state(struct radv_cmd_buffer *cmd_buffer)
 {
@@ -3580,6 +3625,11 @@ radv_emit_rbplus_state(struct radv_cmd_buffer *cmd_buffer)
     *
     * Xclipse 920: skip this fallback. The export remap forces 32_ABGR, whose downconvert is
     * legitimately 0; the fallback would mislabel it as 32_R and corrupt the render target. */
+#ifdef __ANDROID__
+   if (pdev->info.xclipse_model != AC_XCLIPSE_NONE && ac_xclipse_fmtlog())
+      radv_xclipse_fmt_log(cmd_buffer, sx_ps_downconvert, sx_blend_opt_epsilon, sx_blend_opt_control);
+#endif
+
    if (!sx_ps_downconvert && !pdev->info.gfx11_shader_core)
       sx_ps_downconvert = V_028754_SX_RT_EXPORT_32_R;
 
