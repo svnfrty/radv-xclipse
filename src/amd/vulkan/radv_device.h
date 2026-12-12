@@ -167,6 +167,11 @@ struct radv_device {
    uint32_t dispatch_initiator;
    uint32_t dispatch_initiator_task;
 
+   /* Xclipse: live storage images with a pipe-misaligned mip (not L2-coherent). While there are
+    * none, barriers after shader and buffer transfer writes skip the L2 flush
+    * (radv_xclipse_barrier_skips_l2). */
+   uint32_t xclipse_misaligned_storage_images;
+
    /* Xclipse task/mesh emulation rings (radv_xclipse_task_bo). */
    struct radeon_winsys_bo *xclipse_task_bo;
 

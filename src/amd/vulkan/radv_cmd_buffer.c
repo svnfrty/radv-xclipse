@@ -8493,6 +8493,73 @@ can_skip_buffer_l2_flushes(struct radv_device *device)
    return pdev->info.gfx_level == GFX9 || (pdev->info.gfx_level >= GFX10 && !pdev->info.tcc_rb_non_coherent);
 }
 
+/* Xclipse: the source side of a barrier writes back and invalidates the whole L2 after shader
+ * writes, and after transfer writes it also flushes CB and DB, because a memory barrier does not
+ * say what was written (radv_src_access_flush). Neither is needed when
+ *  - the writes are shader writes (a global memory barrier) or shader and transfer writes into one
+ *    buffer (a buffer barrier: RADV writes buffers with CP DMA, CP packets or compute shaders, all
+ *    through L2, never with CB/DB),
+ *  - every L2 client is coherent (can_skip_buffer_l2_flushes, the rule radv_dst_access_flush
+ *    applies to buffers already) and no live storage image has a pipe-misaligned mip, and
+ *  - the host is not a reader (its visibility would otherwise rest on the kernel's fence flush).
+ * The per-CU caches are still invalidated on the destination side. On the 960 this halves the
+ * cost of a compute-to-compute barrier (19 to about 10 us, the vendor's) and of a buffer copy
+ * barrier between render passes (gamebench bloom, rtt).
+ * RADV_XCLIPSE_BARRIER_L2=0 or debug.radv_xclipse_barrier_l2 0 keeps upstream's flushes. */
+static bool
+radv_xclipse_barrier_l2_off(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("RADV_XCLIPSE_BARRIER_L2");
+      int off = e && e[0] == '0';
+#if DETECT_OS_ANDROID
+      if (!(e && e[0])) {
+         char v[PROP_VALUE_MAX] = {0};
+         off = __system_property_get("debug.radv_xclipse_barrier_l2", v) > 0 && v[0] == '0';
+      }
+#endif
+      cached = off;
+   }
+   return cached;
+}
+
+static enum ac_barrier_flags
+radv_xclipse_barrier_skips_l2(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_stages,
+                              VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access,
+                              bool buffer, enum ac_barrier_flags flush_bits)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   if (pdev->info.xclipse_model == AC_XCLIPSE_NONE || cmd_buffer->qf == RADV_QUEUE_TRANSFER ||
+       !can_skip_buffer_l2_flushes(device) || p_atomic_read(&device->xclipse_misaligned_storage_images) ||
+       radv_xclipse_barrier_l2_off())
+      return flush_bits;
+
+   /* Host access is only in the host stage (ALL_COMMANDS covers the queue's commands alone). */
+   if ((dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT) || (dst_access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)))
+      return flush_bits;
+
+   const VkAccessFlags2 writes =
+      vk_expand_src_access_flags2(src_stages, src_access) &
+      (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+       VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+       VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT | VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |
+       VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+   const VkAccessFlags2 skippable = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                    (buffer ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0);
+   if (!writes || (writes & ~skippable))
+      return flush_bits;
+
+   flush_bits &= ~(AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2);
+   if (buffer)
+      flush_bits &= ~(AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_SYNC_AND_INV_CB_META |
+                      AC_BARRIER_SYNC_AND_INV_DB_META);
+   return flush_bits;
+}
+
 /*
  * In vulkan barriers have two kinds of operations:
  *
@@ -17908,8 +17975,11 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
       for (uint32_t i = 0; i < dep_info->memoryBarrierCount; i++) {
          const VkMemoryBarrier2 *barrier = &dep_info->pMemoryBarriers[i];
          src_stage_mask |= barrier->srcStageMask;
-         src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL,
-                                                     NULL, barrier->pNext);
+         src_flush_bits |= radv_xclipse_barrier_skips_l2(
+            cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, barrier->dstStageMask, barrier->dstAccessMask,
+            false,
+            radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL, NULL,
+                                      barrier->pNext));
          dst_stage_mask |= barrier->dstStageMask;
          dst_flush_bits |= radv_get_dst_access_flush(cmd_buffer, barrier->dstStageMask, barrier->dstAccessMask, NULL,
                                                      NULL, barrier->pNext);
@@ -17918,8 +17988,11 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
       for (uint32_t i = 0; i < dep_info->bufferMemoryBarrierCount; i++) {
          const VkBufferMemoryBarrier2 *barrier = &dep_info->pBufferMemoryBarriers[i];
          src_stage_mask |= barrier->srcStageMask;
-         src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL,
-                                                     NULL, barrier->pNext);
+         src_flush_bits |= radv_xclipse_barrier_skips_l2(
+            cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, barrier->dstStageMask, barrier->dstAccessMask,
+            true,
+            radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL, NULL,
+                                      barrier->pNext));
          dst_stage_mask |= barrier->dstStageMask;
          dst_flush_bits |= radv_get_dst_access_flush(cmd_buffer, barrier->dstStageMask, barrier->dstAccessMask, NULL,
                                                      NULL, barrier->pNext);
