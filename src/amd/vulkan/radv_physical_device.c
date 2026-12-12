@@ -387,6 +387,45 @@ radv_use_bvh8(const struct radv_physical_device *pdev)
    return pdev->info.gfx_level >= GFX12 && !radv_emulate_rt(pdev) && !(RADV_DEBUG(instance, BVH4));
 }
 
+/* Apps that place every render target at its guest address, so images of other sizes and formats
+ * share memory with it (Peanuts' BotW: 1600x900 RGBA8 over 1440x810 RGBA8 after a resolution step,
+ * 256x256 R16 tiles over 64x64 RGBA16, R11G11B10F 576x324 over 640x360; ALIAS_BIT on only a few).
+ * DCC keys and blocks are laid out per size and format, so a block one image compressed decodes as
+ * garbage through the other: flickering garbage blocks on terrain. The spec leaves such aliasing
+ * undefined, and no create flag marks the images, so DCC is off for the whole app.
+ * RADV_XCLIPSE_DCC=1 / debug.radv_xclipse_dcc 1 keeps DCC for an A/B. */
+static bool
+radv_xclipse_app_aliases_guest_memory(void)
+{
+#if DETECT_OS_ANDROID
+   static const char *const apps[] = {
+      "dev.nxnative.android.peanuts", /* Peanuts native (Switch) */
+   };
+   const char *e = getenv("RADV_XCLIPSE_DCC");
+   char v[PROP_VALUE_MAX] = {0};
+   if ((e && e[0] == '1') || (!(e && e[0]) && __system_property_get("debug.radv_xclipse_dcc", v) > 0 && v[0] == '1'))
+      return false;
+
+   char pkg[256] = {0};
+   FILE *f = fopen("/proc/self/cmdline", "re");
+   if (f) {
+      if (!fgets(pkg, sizeof(pkg), f))
+         pkg[0] = '\0';
+      fclose(f);
+   }
+   char *colon = strchr(pkg, ':');
+   if (colon)
+      *colon = '\0';
+   for (unsigned i = 0; i < ARRAY_SIZE(apps); i++) {
+      if (!strcmp(pkg, apps[i])) {
+         AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[ARM] DCC off for %s (guest-memory aliasing; debug.radv_xclipse_dcc 1 keeps it)", pkg);
+         return true;
+      }
+   }
+#endif
+   return false;
+}
+
 bool
 radv_is_dcc_disabled(const struct radv_physical_device *pdev)
 {
@@ -3182,7 +3221,8 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
       pdev->emulate_bc && !radv_xclipse_flag_off("RADV_XCLIPSE_BC5_ALIAS", "radv_xclipse_bc5_alias");
    pdev->xclipse_bc7_alias =
       pdev->emulate_bc && !radv_xclipse_flag_off("RADV_XCLIPSE_BC7_ALIAS", "radv_xclipse_bc7_alias");
-   pdev->xclipse_dcc = pdev->info.gfx11_shader_core && !radv_xclipse_flag_off("RADV_XCLIPSE_DCC", "radv_xclipse_dcc");
+   pdev->xclipse_dcc = pdev->info.gfx11_shader_core && !radv_xclipse_flag_off("RADV_XCLIPSE_DCC", "radv_xclipse_dcc") &&
+                       !radv_xclipse_app_aliases_guest_memory();
    pdev->xclipse_dcc_small =
       pdev->xclipse_dcc && !radv_xclipse_flag_off("RADV_XCLIPSE_DCC_SMALL", "radv_xclipse_dcc_small");
    pdev->xclipse_llc = pdev->info.xclipse_model == AC_XCLIPSE_960 &&
