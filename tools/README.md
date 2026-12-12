@@ -70,6 +70,49 @@ modes within one run, never across runs. `bench_task` times back-to-back emulate
 (`./out/xtest-host -d libvulkan_intel.so` or `-d libGLX_nvidia.so.0`) checks the tests
 themselves: all pass on Intel Arc and NVIDIA.
 
+`bench_fp64red` only compiles a shader with double-precision subgroup reductions and scans; it
+never dispatches it. Run it with `RADV_DEBUG=shaders,nocache` and check the ISA for `*_f64`
+instructions: with software fp64 there must be none (a hardware f64 reduction hangs the 960).
+
+## gamebench: game-like performance scenarios
+
+`tools/gamebench/build.sh <ndk>`, then
+`tools/gamebench/run.sh [-n rounds] [-t max_skin_C] [-c cpus] [-o label] driver... [-- gamebench args]`.
+
+Each scenario records every frame from scratch with two frames in flight, as a game does, and
+reports medians of CPU recording and submit time, GPU time per pass (timestamps), frame time
+(wall clock per frame) and the mean GPU clock.
+
+| scenario | what it does like a game |
+|---|---|
+| `draws` | 4,000 draws per frame the DXVK / shadPS4 way: per-object uniforms written by the CPU, a descriptor set bound with a dynamic offset on every draw, push constants, viewport and scissor set again with the same values, buffers rebound every 16 draws, a pipeline change every 50. Reports CPU µs per draw. |
+| `markers` | `draws` with `vkCmdWriteBufferMarkerAMD` after every draw, as Bloodborne-Android does |
+| `deferred` | a Bloodborne-like frame: 4-target G-buffer (RGBA8, RGB10A2, RGBA8, RG16F + D32), lighting as one fullscreen triangle per 128×128 scissor tile, auto exposure (shared-memory reduction + atomics), a 6-level compute bloom chain, tonemap through a 16³ RGBA32F 3D LUT sampled linear |
+| `rtt` | 128 small render-to-texture passes per frame, each after a small buffer copy and its barrier, with layout transitions (emulators) |
+| `upload` | streaming: a 4 MB buffer copy and four RGBA8 and four BC7 512×512 mip chains per frame (BC7 is decoded by the BCn emulation) |
+| `msaa` | 1,500 draws into 4× MSAA colour + depth, resolved at the end of the pass |
+| `compile` | graphics pipeline creation, a different shader binary every time (a random specialization constant defeats every shader cache) |
+
+Drivers are a radv-xclipse zip or `.so`, or `vendor` for the phone's own driver. The vendor
+driver is reached through the system Vulkan loader (`gamebench -L`); its libraries are only in
+the sphal linker namespace, so it cannot be opened directly from `/data/local/tmp`. It has no BC
+formats: compare against it with `-- -nobc`, which makes every driver use RGBA8 textures.
+
+The drivers alternate in every round (A B C A B C …) and the script waits before each run
+until the SKIN sensor is at or below 37 °C (`-t`), under the first throttling step at 38 °C:
+the GPU clock still changes between runs, so compare GPU times at similar clocks (the `gpu_mhz`
+row) and prefer more rounds over longer runs. gamebench runs pinned to the core with the highest
+`cpu_capacity` (`-c auto`: cpu9, the 3.8 GHz prime core of the S26), where a game's render thread
+runs. Unpinned, RADV's CPU times jumped between about 3.2 and 5 ms from frame to frame, enough to
+swing a median by 30%. `-c none` turns pinning off, `-c 6-8` picks other cores (converted to
+the hex mask Android's toybox `taskset` wants). Logs and `all.csv` go to
+`tools/gamebench/results/<date>[-label]/`; `compare.py all.csv` prints the medians per driver and
+the change against the first one. gamebench arguments: `-r WxH` (default 1920x1080), `-f`
+frames (60), `-w` warm-up frames (15), `-s` scale for draw and object counts, scenario names.
+
+`HOST=1 tools/gamebench/build.sh` builds a PC binary; `./out/gamebench-host -L` runs it on the
+desktop driver through the system loader.
+
 ## cts: Khronos Vulkan CTS (dEQP-VK)
 
 1. `tools/cts/build-cts.sh <ndk>` builds dEQP-VK as a native Android executable from

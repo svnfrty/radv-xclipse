@@ -1,0 +1,28 @@
+#version 450
+// Auto exposure: average log luminance of every 4th pixel, reduced in shared memory, one atomic
+// per workgroup.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D hdr;
+layout(set = 0, binding = 2, std430) buffer Lum { uint sum; uint count; } lum;
+shared float s[256];
+void main() {
+   ivec2 p = ivec2(gl_GlobalInvocationID.xy) * 4;
+   ivec2 sz = textureSize(hdr, 0);
+   float l = 0.0;
+   if (all(lessThan(p, sz))) {
+      vec3 c = texelFetch(hdr, p, 0).rgb;
+      l = log2(max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-4)) + 20.0;
+   }
+   uint i = gl_LocalInvocationIndex;
+   s[i] = l;
+   barrier();
+   for (uint k = 128u; k > 0u; k >>= 1) {
+      if (i < k)
+         s[i] += s[i + k];
+      barrier();
+   }
+   if (i == 0u) {
+      atomicAdd(lum.sum, uint(s[0] * 16.0));
+      atomicAdd(lum.count, 256u);
+   }
+}

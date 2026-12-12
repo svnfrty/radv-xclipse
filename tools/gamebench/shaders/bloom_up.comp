@@ -1,0 +1,19 @@
+#version 450
+// Bloom: add a 9-tap tent of the next smaller mip into this one.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D lower;
+layout(set = 0, binding = 1, rgba16f) uniform image2D dst;
+layout(push_constant) uniform PC { vec2 inv_dst; float threshold; float pad; } pc;
+void main() {
+   ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+   if (any(greaterThanEqual(p, imageSize(dst))))
+      return;
+   vec2 uv = (vec2(p) + 0.5) * pc.inv_dst;
+   vec2 o = pc.inv_dst;
+   vec4 s = texture(lower, uv) * 4.0 +
+            (texture(lower, uv + vec2(o.x, 0.0)) + texture(lower, uv - vec2(o.x, 0.0)) +
+             texture(lower, uv + vec2(0.0, o.y)) + texture(lower, uv - vec2(0.0, o.y))) * 2.0 +
+            texture(lower, uv + o) + texture(lower, uv - o) + texture(lower, uv + vec2(o.x, -o.y)) +
+            texture(lower, uv + vec2(-o.x, o.y));
+   imageStore(dst, p, imageLoad(dst, p) + s / 16.0);
+}

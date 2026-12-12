@@ -1,0 +1,19 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Compile-only (bench_fp64red): subgroup reductions and scans of doubles. Never dispatched: on
+// the Xclipse a hardware f64 reduction hangs the GPU, so the test only inspects the compiled ISA.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 1, std430) readonly buffer In { double d[]; } i_;
+layout(set = 0, binding = 2, std430) writeonly buffer Out { double o[]; } o_;
+void main() {
+   uint id = gl_GlobalInvocationID.x;
+   double v = i_.d[id];
+   o_.o[id * 8 + 0] = subgroupAdd(v);
+   o_.o[id * 8 + 1] = subgroupMul(v);
+   o_.o[id * 8 + 2] = subgroupMin(v);
+   o_.o[id * 8 + 3] = subgroupMax(v);
+   o_.o[id * 8 + 4] = subgroupInclusiveAdd(v);
+   o_.o[id * 8 + 5] = subgroupExclusiveAdd(v);
+   o_.o[id * 8 + 6] = subgroupInclusiveMin(v);
+   o_.o[id * 8 + 7] = subgroupExclusiveMax(v);
+}

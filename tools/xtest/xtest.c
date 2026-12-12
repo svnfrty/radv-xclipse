@@ -1707,6 +1707,18 @@ test_ahb_import(void)
 }
 #endif
 
+/* Compile-only (run only when named): subgroup reductions/scans of doubles. The pipeline is created
+ * and never dispatched; run with RADV_DEBUG=shaders and check the ISA for hardware *_f64 ops. */
+static bool
+bench_fp64red(void)
+{
+   struct kernel k;
+   if (!kernel_create(&k, spv_fp64red_comp, sizeof(spv_fp64red_comp)))
+      return false;
+   kernel_destroy(&k);
+   return true;
+}
+
 static const struct {
    const char *name;
    bool (*fn)(void);
@@ -1720,6 +1732,7 @@ static const struct {
    {"bench_marker", bench_marker, "benchmark: VK_AMD_buffer_marker after every draw (run only when named)"},
    {"bench_task", bench_task, "benchmark: back-to-back emulated task draws (run only when named)"},
    {"bench_fp64op", bench_fp64op, "diagnostic: one 64-bit operation per dispatch (run only when named)"},
+   {"bench_fp64red", bench_fp64red, "compile-only: subgroup reductions/scans of doubles (run only when named)"},
    {"fp64", test_fp64, "64-bit float conversions, classification and arithmetic vs the CPU"},
    {"task_ssbo", test_task_ssbo, "task shaders writing storage buffers, payload/shared memory up to the limits"},
 #ifdef __ANDROID__
