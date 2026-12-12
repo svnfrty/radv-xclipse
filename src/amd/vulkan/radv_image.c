@@ -2277,6 +2277,17 @@ radv_bind_image_memory(struct radv_device *device, struct radv_image *image, uin
 
    radv_rmv_log_image_bind(device, bind_idx, radv_image_to_handle(image));
 
+#ifdef __ANDROID__
+   /* With debug.radv_xclipse_log >= 1: where each colour target lands, to find images of other
+    * formats sharing memory with a DCC image (tag RADV_BIND). */
+   if (ac_xclipse_log_level() >= 1 && (image->vk.usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR))
+      __android_log_print(ANDROID_LOG_INFO, "RADV_BIND",
+                          "[BIND] img %p va 0x%llx range 0x%llx fmt %u %ux%u layers %u flags 0x%llx dcc %d", (void *)image,
+                          (unsigned long long)image->bindings[bind_idx].addr, (unsigned long long)range,
+                          image->vk.format, image->vk.extent.width, image->vk.extent.height, image->vk.array_layers,
+                          (unsigned long long)image->vk.create_flags, radv_image_has_dcc(image));
+#endif
+
    vk_address_binding_report(&instance->vk, &image->vk.base, image->bindings[bind_idx].addr,
                              image->bindings[bind_idx].range, VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
 }
