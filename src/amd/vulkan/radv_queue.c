@@ -19,6 +19,7 @@
 #include "radv_device_memory.h"
 #include "radv_formats.h"
 #include "radv_image.h"
+#include "radv_xclipse_scratch.h"
 #include "vk_common_entrypoints.h"
 #include "vk_semaphore.h"
 #include "vk_sync.h"
@@ -1462,14 +1463,26 @@ radv_update_preambles(struct radv_queue_state *queue, struct radv_device *device
    *use_perf_counters = false;
    *has_follower = false;
 
+   /* Xclipse: ACO targets the GFX11 shader core (256-byte scratch units), but RADV still encodes
+    * scratch in GFX10.3 units (1 KiB): convert the size per wave so the stride covers it (mode 1:
+    * either unit, mode 2: 1 KiB; ac_xclipse_scratch_stride). WAVES stays a total count, as GFX10.3
+    * encodes it. */
+   const unsigned xclipse_scratch = ac_xclipse_scratch_stride(&pdev->info);
+
    for (uint32_t j = 0; j < cmd_buffer_count; j++) {
       struct radv_cmd_buffer *cmd_buffer = container_of(cmd_buffers[j], struct radv_cmd_buffer, vk);
 
-      needs.scratch_size_per_wave =
-         MAX2(needs.scratch_size_per_wave, cmd_buffer->queue_state.scratch_size_per_wave_needed);
+      uint32_t gfx_bytes = cmd_buffer->queue_state.scratch_size_per_wave_needed;
+      uint32_t cs_bytes = cmd_buffer->queue_state.compute_scratch_size_per_wave_needed;
+      /* Convert new requirements only: the queue already stores converted sizes. */
+      if (xclipse_scratch &&
+          (!radv_xclipse_scratch_convert(xclipse_scratch, gfx_bytes, &gfx_bytes) ||
+           !radv_xclipse_scratch_convert(xclipse_scratch, cs_bytes, &cs_bytes)))
+         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+      needs.scratch_size_per_wave = MAX2(needs.scratch_size_per_wave, gfx_bytes);
       needs.scratch_waves = MAX2(needs.scratch_waves, cmd_buffer->queue_state.scratch_waves_wanted);
-      needs.compute_scratch_size_per_wave =
-         MAX2(needs.compute_scratch_size_per_wave, cmd_buffer->queue_state.compute_scratch_size_per_wave_needed);
+      needs.compute_scratch_size_per_wave = MAX2(needs.compute_scratch_size_per_wave, cs_bytes);
       needs.compute_scratch_waves =
          MAX2(needs.compute_scratch_waves, cmd_buffer->queue_state.compute_scratch_waves_wanted);
       needs.esgs_ring_size = MAX2(needs.esgs_ring_size, cmd_buffer->queue_state.esgs_ring_size_needed);
@@ -1484,17 +1497,32 @@ radv_update_preambles(struct radv_queue_state *queue, struct radv_device *device
       *has_follower |= !!cmd_buffer->gang.cs;
    }
 
-   /* Sanitize scratch size information. */
-   needs.scratch_waves =
-      needs.scratch_size_per_wave ? MIN2(needs.scratch_waves, UINT32_MAX / needs.scratch_size_per_wave) : 0;
-   needs.compute_scratch_waves =
-      needs.compute_scratch_size_per_wave
-         ? MIN2(needs.compute_scratch_waves, UINT32_MAX / needs.compute_scratch_size_per_wave)
-         : 0;
+   /* Sanitize scratch size information. Keep the existing path for other GPUs. */
+   if (!xclipse_scratch) {
+      needs.scratch_waves =
+         needs.scratch_size_per_wave ? MIN2(needs.scratch_waves, UINT32_MAX / needs.scratch_size_per_wave) : 0;
+      needs.compute_scratch_waves =
+         needs.compute_scratch_size_per_wave
+            ? MIN2(needs.compute_scratch_waves, UINT32_MAX / needs.compute_scratch_size_per_wave)
+            : 0;
+   } else {
+      if (!needs.scratch_size_per_wave)
+         needs.scratch_waves = 0;
+      if (!needs.compute_scratch_size_per_wave)
+         needs.compute_scratch_waves = 0;
+   }
 
    /* Compute the optimal scratch wavesize. */
    needs.scratch_size_per_wave = ac_compute_scratch_wavesize(&pdev->info, needs.scratch_size_per_wave);
    needs.compute_scratch_size_per_wave = ac_compute_scratch_wavesize(&pdev->info, needs.compute_scratch_size_per_wave);
+
+   /* Include the odd-stride padding in the size check. Do not truncate the
+    * allocation or lower the retained wave count on a stride increase. */
+   if (xclipse_scratch &&
+       (needs.scratch_waves > G_0286E8_WAVES(UINT32_MAX) || needs.compute_scratch_waves > G_00B860_WAVES(UINT32_MAX) ||
+        !radv_xclipse_scratch_allocation_fits(needs.scratch_size_per_wave, needs.scratch_waves) ||
+        !radv_xclipse_scratch_allocation_fits(needs.compute_scratch_size_per_wave, needs.compute_scratch_waves)))
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    if (pdev->info.gfx_level >= GFX11 && queue->qf == RADV_QUEUE_GENERAL) {
       needs.ge_rings = true;

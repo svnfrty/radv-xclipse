@@ -345,6 +345,39 @@ ac_xclipse_full_db_flush(const struct radeon_info *info)
    return knob > 0 || info->xclipse_model == AC_XCLIPSE_530;
 }
 
+/* RADV_XCLIPSE_SCRATCH / debug.radv_xclipse_scratch: scratch ring stride for the GFX11 shader core.
+ * ACO reports scratch per wave in 256-byte units, but the queue encodes WAVESIZE in GFX10.3's 1 KiB
+ * units, so a 1,280-byte spill got WAVESIZE=1 and waves overwrote each other's scratch (c85b93f,
+ * JimVulkan/radv-xclipse PR #38, found on the 940).
+ *   0 = off (upstream).
+ *   1 = covering stride (PR #38): WAVESIZE = the 256-byte unit count and 1 KiB reserved per unit,
+ *       right whichever unit the hardware reads; 4x the scratch memory if it reads 1 KiB.
+ *   2 = round the size up to 1 KiB. The 960 reads WAVESIZE in 1 KiB units (xtest scratch: without
+ *       a fix only the sizes that are short in 1 KiB units break, 66 and 72 words per lane don't).
+ * Default: 2 on the 960, 1 on the 940 (its unit is unmeasured), 0 elsewhere. A knob value applies
+ * to any Xclipse with the GFX11 shader core. */
+unsigned
+ac_xclipse_scratch_stride(const struct radeon_info *info)
+{
+   static int knob = -2;
+   const bool first = knob == -2;
+   const char *src = "default";
+   if (first)
+      knob = xclipse_knob_int("RADV_XCLIPSE_SCRATCH", "debug.radv_xclipse_scratch", &src);
+   unsigned mode = 0;
+   if (info->xclipse_model != AC_XCLIPSE_NONE && info->gfx11_shader_core && info->gfx_level == GFX10_3) {
+      if (knob >= 0)
+         mode = MIN2(knob, 2);
+      else if (info->xclipse_model == AC_XCLIPSE_960)
+         mode = 2;
+      else if (info->xclipse_model == AC_XCLIPSE_940)
+         mode = 1;
+   }
+   if (first && info->xclipse_model != AC_XCLIPSE_NONE)
+      RADV_LOGI("[XCLIPSE] scratch stride mode %u (knob %d from %s, max_se %u)", mode, knob, src, info->max_se);
+   return mode;
+}
+
 /* RADV_XCLIPSE_MESH / debug.radv_xclipse_mesh: VK_EXT_mesh_shader, on by default; 0 hides it on
  * any Xclipse. Measured on the 920 with probe/gfx/mshp (radv-xclipse issue 23 reports the same on
  * the 940): direct mesh draws render; DISPATCH_MESH_INDIRECT_MULTI hangs the GPU with a draw count

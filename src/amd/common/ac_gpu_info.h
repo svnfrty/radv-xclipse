@@ -598,6 +598,7 @@ const struct ac_xclipse_chip *ac_xclipse_chip_info(const struct radeon_info *inf
 /* This chip's vendor binner configuration, or NULL to bin the upstream way. */
 const struct ac_xclipse_pbb *ac_xclipse_pbb(const struct radeon_info *info);
 bool ac_xclipse_full_db_flush(const struct radeon_info *info);
+unsigned ac_xclipse_scratch_stride(const struct radeon_info *info);
 bool ac_xclipse_mesh_shaders(const struct radeon_info *info);
 bool ac_xclipse_legacy_sync(const struct radeon_info *info);
 bool ac_xclipse_fmask(const struct radeon_info *info);
