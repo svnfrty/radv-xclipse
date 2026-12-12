@@ -581,13 +581,41 @@ radv_instr_is_fp64_alu(const nir_instr *instr, const void *data)
    return instr->type == nir_instr_type_alu && radv_alu_is_fp64(nir_instr_as_alu(instr));
 }
 
+/* A subgroup reduction or scan of doubles: ACO would expand it to hardware f64 math (v_add_f64,
+ * v_min_f64, ... between DPP lanes), which hung the 960. radv_lower_soft_fp64 turns it into
+ * shuffles and plain ALU ops first, which the soft lowering then replaces. */
+static bool
+radv_is_fp64_reduce(const nir_intrinsic_instr *intrin, const void *data)
+{
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan:
+      break;
+   default:
+      return false;
+   }
+   if (intrin->def.bit_size != 64)
+      return false;
+   switch (nir_intrinsic_reduction_op(intrin)) {
+   case nir_op_fadd:
+   case nir_op_fmul:
+   case nir_op_fmin:
+   case nir_op_fmax:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool
 radv_shader_has_fp64(nir_shader *nir)
 {
    nir_foreach_function_impl (impl, nir) {
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
-            if (radv_instr_is_fp64_alu(instr, NULL))
+            if (radv_instr_is_fp64_alu(instr, NULL) ||
+                (instr->type == nir_instr_type_intrinsic && radv_is_fp64_reduce(nir_instr_as_intrinsic(instr), NULL)))
                return true;
          }
       }
@@ -798,7 +826,8 @@ radv_soft_fp64_prelower_pass(nir_shader *nir, nir_shader *lib)
 }
 
 static void
-radv_lower_soft_fp64(const struct radv_compiler_info *compiler_info, nir_shader *nir)
+radv_lower_soft_fp64(const struct radv_compiler_info *compiler_info, nir_shader *nir,
+                     const nir_lower_subgroups_options *subgroup_options)
 {
    if (!compiler_info->key.soft_fp64 || !radv_shader_has_fp64(nir))
       return;
@@ -806,6 +835,20 @@ radv_lower_soft_fp64(const struct radv_compiler_info *compiler_info, nir_shader 
    nir_shader *lib = radv_get_softfp64_library(compiler_info);
    if (!lib)
       return;
+
+   /* Reductions and scans of doubles become shuffles + plain f64 ops (see radv_is_fp64_reduce). */
+   nir_lower_subgroups_options reduce_options = *subgroup_options;
+   reduce_options.filter = radv_is_fp64_reduce;
+   reduce_options.filter_data = NULL;
+   reduce_options.lower_reduce = true;
+   bool reduced = false;
+   NIR_PASS(reduced, nir, nir_lower_subgroups, &reduce_options);
+   if (reduced) {
+      /* The expansion emits what the shader's own nir_lower_subgroups already lowered elsewhere
+       * (64-bit shuffles, load_subgroup_size), which the pass does not revisit and ACO cannot
+       * select: run that lowering again, as radv does after nir_opt_shared_vars_to_subgroup. */
+      NIR_PASS(_, nir, nir_lower_subgroups, subgroup_options);
+   }
 
    NIR_PASS(_, nir, nir_lower_frexp);
 
@@ -1235,7 +1278,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
    if (lower_flrp != 0)
       NIR_PASS(progress, nir, nir_lower_flrp, lower_flrp, false /* always precise */);
 
-   radv_lower_soft_fp64(compiler_info, nir);
+   radv_lower_soft_fp64(compiler_info, nir, &lower_subgroup_options);
 
    if (stage->key.descriptor_heap) {
       const vk_nir_lower_descriptor_heaps_options heap_options = {

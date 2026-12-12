@@ -229,7 +229,9 @@ lower_task_launch_mesh_workgroups(nir_builder *b,
           * workgroup, the grid packed into the two words the CP copies to user data. */
          nir_def *n = nir_imul(b, nir_imul(b, x, y), z);
          nir_def *xy = nir_ior(b, x, nir_ishl_imm(b, y, 16));
-         task_write_draw_ring(b, nir_vec4(b, n, nir_imm_int(b, 1), xy, z), 0, s);
+         /* z < 65536: the mesh shader finds its payload through the ring entry stored above it. */
+         nir_def *z_entry = nir_ior(b, z, nir_ishl_imm(b, task_ring_entry_index(b, s), 16));
+         task_write_draw_ring(b, nir_vec4(b, n, nir_imm_int(b, 1), xy, z_entry), 0, s);
 
          /* The first workgroup stores the draw count in the last ring entry. */
          nir_if *if_first = nir_push_if(b, nir_ieq_imm(b, task_workgroup_index(b, s), 0));
