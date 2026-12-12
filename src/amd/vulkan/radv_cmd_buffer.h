@@ -382,6 +382,12 @@ struct radv_cmd_state {
    /* Whether DRAW_{INDEX}_INDIRECT_{MULTI} is emitted. */
    bool uses_draw_indirect;
 
+   /* Xclipse task emulation: next free task ring entry of this command buffer. Task draws take
+    * consecutive entries so they don't wait for the previous draw's mesh shaders; only a wrap (or
+    * the first task draw, or one after vkCmdExecuteCommands) waits. */
+   uint32_t xclipse_task_ring_pos;
+   bool xclipse_task_ring_live;
+
    struct radv_ia_multi_vgt_param_helpers ia_multi_vgt_param;
 
    /* Tessellation info when patch control points is dynamic. */

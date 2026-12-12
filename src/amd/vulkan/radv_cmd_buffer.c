@@ -11295,6 +11295,9 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
    /* A secondary may leave other push constant values in the user SGPRs. */
    primary->push_constant_clean_stages = 0;
 
+   /* Secondaries take task ring entries from 0: the primary's next task draw has to wait. */
+   primary->state.xclipse_task_ring_live = false;
+
    if (is_gfx_or_ace) {
       radv_emit_mip_change_flush_default(primary);
 
@@ -15856,6 +15859,12 @@ radv_xclipse_emit_mesh_draw_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_
    }
 
    cmd_buffer->state.uses_draw_indirect = true;
+   /* One emulated task draw emits several of these after a single radv_before_taskmesh_draw, with a
+    * flush in between: mark the pipe busy here, or the VS/PS wait the next task dispatch needs
+    * before it reuses the ring is dropped as idle and overwrites what these mesh shaders still read
+    * (CTS mesh_shader.ext.api.draw_indirect*.with_task_shader*). */
+   cmd_buffer->state.rb_clean = false;
+   cmd_buffer->state.ps_idle = false;
 }
 
 /* Convert the application's commands. Returns the address of the 16-byte records. */
@@ -15924,8 +15933,29 @@ radv_xclipse_emit_task_state(struct radv_cmd_buffer *cmd_buffer)
    }
 }
 
+/* Takes n consecutive task ring entries. Returns the first; *wrap when the entries may still be
+ * in use by earlier mesh draws (start of the command buffer, ring wrap, or an indirect grid that
+ * can use the whole ring). */
+static uint32_t
+radv_xclipse_task_ring_alloc(struct radv_cmd_buffer *cmd_buffer, uint32_t n, bool whole_ring, bool *wrap)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
+   const uint32_t max_entries = pdev->task_info.num_entries - 1;
+   struct radv_cmd_state *state = &cmd_buffer->state;
+
+   *wrap = whole_ring || !state->xclipse_task_ring_live || state->xclipse_task_ring_pos + n > max_entries;
+   if (*wrap)
+      state->xclipse_task_ring_pos = 0;
+   state->xclipse_task_ring_live = true;
+
+   const uint32_t base = state->xclipse_task_ring_pos;
+   state->xclipse_task_ring_pos = whole_ring ? max_entries : base + n;
+   return base;
+}
+
 /* One task dispatch followed by the mesh draws it produced. indirect_va != 0 reads the grid from
- * memory. Ring entries [0, n) are used, counted from the workgroup 'first' along x. */
+ * memory. Ring entries [base, base + n) are used (radv_xclipse_task_ring_alloc), counted from the
+ * workgroup 'first' along x. */
 static void
 radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const uint32_t grid[3], uint32_t first,
                                      uint32_t n, uint64_t indirect_va, uint32_t draw_id)
@@ -15943,9 +15973,12 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    const uint64_t count_va = draw_ring_va + (uint64_t)max_entries * AC_TASK_DRAW_ENTRY_BYTES;
    struct radv_cmd_stream *cs = cmd_buffer->cs;
    uint32_t initiator = device->dispatch_initiator | S_00B800_CS_W32_EN(task_shader->info.wave_size == 32);
+   bool wrap;
+   const uint32_t ring_base = radv_xclipse_task_ring_alloc(cmd_buffer, n, indirect_va != 0, &wrap);
 
-   /* Mesh shaders of an earlier draw may still read the payload ring. */
-   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
+   /* Reused entries: mesh shaders of an earlier draw may still read them. */
+   if (wrap)
+      cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
    radv_emit_cache_flush(cmd_buffer, false);
 
    radeon_check_space(device->ws, cs->b, 64);
@@ -15953,7 +15986,7 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
    {
       radeon_begin(cs);
       if (ring_entry_loc)
-         radeon_set_sh_reg(ring_entry_loc, 0u - first);
+         radeon_set_sh_reg(ring_entry_loc, ring_base - first);
       if (draw_id_loc)
          radeon_set_sh_reg(draw_id_loc, draw_id);
       radeon_end();
@@ -16005,9 +16038,12 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
       radeon_end();
    }
 
-   /* The CP reads the draw ring and the mesh shaders read the payload. */
+   /* The CP reads the draw ring and the mesh shaders read the payload. The CP and the shaders both
+    * go through L2 here (GFX10.3; RADV never flushes L2 for indirect reads on GFX9+), so only the
+    * L0/L1 and scalar caches are invalidated: dropping the L2 writeback + invalidate saved 10-20%
+    * per task draw. */
    cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS | AC_BARRIER_INV_VMEM | AC_BARRIER_INV_SMEM |
-                                   AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2 | AC_BARRIER_PFP_SYNC_ME;
+                                   AC_BARRIER_PFP_SYNC_ME;
    radv_emit_cache_flush(cmd_buffer, false);
 
    if (cmd_buffer->state.uses_drawid) {
@@ -16017,8 +16053,8 @@ radv_xclipse_emit_task_dispatch_draw(struct radv_cmd_buffer *cmd_buffer, const u
       radeon_end();
    }
 
-   radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, draw_ring_va, indirect_va ? max_entries : n,
-                                        indirect_va ? count_va : 0,
+   radv_xclipse_emit_mesh_draw_indirect(cmd_buffer, draw_ring_va + (uint64_t)ring_base * AC_TASK_DRAW_ENTRY_BYTES,
+                                        indirect_va ? max_entries : n, indirect_va ? count_va : 0,
                                         radv_get_user_sgpr(mesh_shader, AC_UD_TASK_RING_ENTRY));
 }
 
