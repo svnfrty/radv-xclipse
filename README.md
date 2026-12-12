@@ -27,12 +27,15 @@ Based on upstream v1.9.5 (Mesa 27.0.0-devel):
 | Faster 3D LUT filtering | colour grading through a float lookup table (Bloodborne) costs a third of what it did: 8 texture fetches per pixel instead of 9, and no integer division |
 | Barriers after compute writes skip the L2 cache flush | a compute-to-compute barrier takes about 10 µs instead of 19, like Samsung's driver: bloom and other compute chains run about 11% faster |
 | Colour and depth caches are tracked apart | a render pass without a depth target no longer leaves every later barrier paying a full GPU drain: chains of small render-to-texture passes (emulators) run 18% faster, a deferred frame 9% |
+| Scratch memory per wave is rounded up to 1 KiB | shaders that spill to scratch memory (large local arrays, heavy register pressure) could overwrite each other's spills: the compiler counts scratch in 256-byte units, the GPU reads the size in 1 KiB units. From [vscunha's PR #38 upstream](https://github.com/JimVulkan/radv-xclipse/pull/38) for the 940, here in a leaner form for the 960 |
 
 Switches for the last three, to rule them out when something renders wrong (environment variable,
 or `setprop` on Android): `RADV_XCLIPSE_FILTER3D=0` (`debug.radv_xclipse_filter3d 0`) turns the
 LUT filtering off, `RADV_XCLIPSE_BARRIER_L2=0` (`debug.radv_xclipse_barrier_l2 0`) restores the L2
 flushes, and `RADV_XCLIPSE_RBCLEAN=0` (`debug.radv_xclipse_rbclean 0`) restores every colour and
-depth cache flush.
+depth cache flush. `RADV_XCLIPSE_SCRATCH` (`debug.radv_xclipse_scratch`) picks the scratch fix:
+`0` off, `1` PR #38's stride (right whichever unit the GPU reads, four times the scratch memory),
+`2` rounding to 1 KiB (the default on the 960; the 940 defaults to `1`).
 
 Earlier fixes from this fork, now part of upstream: the S26's gralloc buffers (the driver failed to
 start on the S26 without it), the checkerboard lighting (`ALTERNATE_RBS_PER_TILE` off), and the
