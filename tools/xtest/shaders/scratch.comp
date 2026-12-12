@@ -1,0 +1,30 @@
+#version 450
+// Scratch spill check: a private array indexed with values the compiler cannot know lives in scratch
+// memory (RADV moves function-temp arrays over 256 bytes there). Every invocation fills its array
+// with values derived from its own id, spins so that other waves run meanwhile, then reads the
+// array back in another order. A scratch ring whose per-wave stride is shorter than what the shader
+// uses lets neighbouring waves overwrite each other: the count of wrong elements goes to outv[g].
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint N = 69;
+layout(push_constant) uniform P { uint seed; uint wofs; uint rofs; uint spin; } pc;
+layout(std430, binding = 2) writeonly buffer O { uint outv[]; };
+
+uint val(uint g, uint i) { return (g * 2654435761u) ^ (i * 40503u + pc.seed); }
+
+void main() {
+   uint g = gl_GlobalInvocationID.x;
+   uint a[N];
+   for (uint i = 0u; i < N; i++) {
+      uint k = (i + pc.wofs) % N;
+      a[k] = val(g, k);
+   }
+   uint acc = g;
+   for (uint j = 0u; j < pc.spin; j++)
+      acc = acc * 1664525u + 1013904223u;
+   uint bad = 0u;
+   for (uint i = 0u; i < N; i++) {
+      uint k = (i + pc.rofs + (acc & 0x80000000u & pc.seed)) % N;
+      bad += a[k] != val(g, k) ? 1u : 0u;
+   }
+   outv[g] = bad;
+}

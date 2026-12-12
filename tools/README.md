@@ -56,6 +56,7 @@ are pulled into `tools/xtest/results/`.
 | `filter_linear` | linear filtering of 32-bit float, 16-bit UNORM and 16-bit float textures, 2D and 3D: a format must either not advertise `FILTER_LINEAR` or actually filter (c6876df, the 3D LUT lowering) |
 | `bc_decode` | BC1 / BC4 / BC7 (mode 6) blocks decoded by the GPU path vs a CPU decoder (BC7 is re-encoded to BC3 by default, so only gross errors fail) |
 | `subgroup64` | subgroup shuffles across the two wave64 halves, `subgroupAdd`, ballot |
+| `scratch` | 262,144 invocations at once each fill a dynamically indexed local array (66-129 words per lane, so it lives in scratch memory) and read it back after a spin: no wave may overwrite another's scratch. Without a scratch fix the 960 corrupts 69, 71 and 77 words (short only in 1 KiB units) and keeps 66 and 72 (short in 256-byte units), so it reads the size in 1 KiB units |
 | `mesh_shader` | a `VK_EXT_mesh_shader` quad covers the target (cc87fdf) |
 | `task_ssbo` | a task shader writes a storage buffer itself, with payload and shared memory up to the advertised limits (the emulated task draw used to skip its descriptor sets) |
 | `ahb_import` | an AHardwareBuffer imported as a colour target, read back through `AHardwareBuffer_lock` (f90d63e) |

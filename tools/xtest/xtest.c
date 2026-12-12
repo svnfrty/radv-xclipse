@@ -1215,6 +1215,59 @@ test_subgroup64(void)
    return ok;
 }
 
+/* Scratch ring stride (c85b93f, PR #38 upstream): a shader spilling N 32-bit words per lane needs
+ * 256*N bytes per wave64. ACO reports that in 256-byte units, but the queue encoded WAVESIZE in
+ * GFX10.3's 1 KiB units: (256*N | 1024) >> 10. If the hardware reads WAVESIZE in 1 KiB units, the
+ * stride is short when N & 4 and N % 4 != 0 (69, 71, 77: one wave overwrites the next one's tail);
+ * if it reads 256-byte units, every N is short (66 and 72 too). So which sizes fail without the fix
+ * says which unit the hardware uses. Many waves at once, each spinning between its writes and reads,
+ * so that neighbours in the ring overlap in time. */
+static bool
+test_scratch(void)
+{
+   static const uint32_t sizes[] = {66, 69, 71, 72, 77, 100, 129};
+   const uint32_t groups = 4096, inv = groups * 64, rounds = 3;
+   struct buf out = {0};
+   bool ok = buf_create(&out, inv * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   uint32_t failed_sizes = 0;
+   char fails[256] = "";
+   for (uint32_t s = 0; ok && s < ARRAY_LEN(sizes); s++) {
+      uint32_t n = sizes[s];
+      const VkSpecializationMapEntry me = {0, 0, 4};
+      const VkSpecializationInfo si = {1, &me, 4, &n};
+      struct kernel k;
+      kernel_spec = &si;
+      ok = kernel_create(&k, spv_scratch_comp, sizeof(spv_scratch_comp));
+      kernel_spec = NULL;
+      if (!ok)
+         break;
+      kernel_bind(&k, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, &out);
+      uint32_t bad_inv = 0, bad_words = 0;
+      for (uint32_t r = 0; ok && r < rounds; r++) {
+         const uint32_t pc[4] = {0x1234567u + r * 977u, (r * 13u + 5u) % n, (r * 29u + 11u) % n, 2000};
+         memset(out.map, 0xff, inv * 4);
+         ok = kernel_run(&k, groups, 1, pc, sizeof(pc));
+         const uint32_t *o = out.map;
+         for (uint32_t g = 0; ok && g < inv; g++) {
+            bad_inv += o[g] != 0;
+            bad_words += o[g] == 0xffffffffu ? n : o[g];
+         }
+      }
+      kernel_destroy(&k);
+      vlog("N=%3u words/lane (%5u B per wave64): %u of %u invocations wrong, %u wrong words\n", n,
+           n * 256, bad_inv, inv * rounds, bad_words);
+      if (bad_inv) {
+         failed_sizes++;
+         snprintf(fails + strlen(fails), sizeof(fails) - strlen(fails), "%s%u (%u inv)",
+                  failed_sizes > 1 ? ", " : "", n, bad_inv);
+      }
+   }
+   buf_destroy(&out);
+   if (ok && failed_sizes)
+      ok = failf("spilled arrays corrupted at N = %s", fails);
+   return ok;
+}
+
 /* cc87fdf: mesh shaders. Two triangles from a mesh shader must cover the target. */
 static bool
 test_mesh_shader(void)
@@ -1902,6 +1955,7 @@ static const struct {
    {"dcc_readback", test_dcc_readback, "DCC-compressed renders (constant/gradient/noise/checker, clear) read back by the texture unit"},
    {"bc_decode", test_bc_decode, "BC1/BC4/BC5/BC7 emulation against a CPU decoder"},
    {"subgroup64", test_subgroup64, "subgroup shuffles across wave halves, reductions"},
+   {"scratch", test_scratch, "spilled private arrays survive many concurrent waves (scratch ring stride, c85b93f)"},
    {"mesh_shader", test_mesh_shader, "VK_EXT_mesh_shader draws (cc87fdf)"},
    {"bench_marker", bench_marker, "benchmark: VK_AMD_buffer_marker after every draw (run only when named)"},
    {"bench_task", bench_task, "benchmark: back-to-back emulated task draws (run only when named)"},
