@@ -11,9 +11,11 @@
  * This pass filters single-level 3D textures in the shader when the bound image has one of those
  * formats and the sampler asks for linear filtering: the 8 neighbouring texels are fetched and
  * blended. The format, level range, filter and address modes are read from the descriptors at run
- * time, so every other texture keeps the hardware sample; the original sample is kept and only
- * replaced. Wrap and clamp-to-edge address modes are emulated; anything else keeps the hardware
- * result. Runs after radv_nir_lower_descriptors (texture and sampler handles are descriptors).
+ * time, so every other texture keeps the hardware sample. Wrap and clamp-to-edge address modes are
+ * emulated; anything else keeps the hardware result. With uniform descriptors the hardware sample
+ * moves into the other branch, so a filtered texture costs 8 fetches instead of 9 (the branch is
+ * uniform, so implicit derivatives stay valid); with non-uniform ones it is kept and replaced.
+ * Runs after radv_nir_lower_descriptors (texture and sampler handles are descriptors).
  */
 
 #include "ac_gpu_info.h"
@@ -36,12 +38,14 @@ static const enum pipe_format unfilterable[] = {
    PIPE_FORMAT_R16G16B16A16_SNORM,
 };
 
-/* idx is wrapped (WRAP) or clamped (CLAMP_LAST_TEXEL) into [0, size). */
+/* idx is in [-1, size]: wrapped (WRAP) or clamped (CLAMP_LAST_TEXEL) into [0, size). The wrapped
+ * coordinate was reduced to [0, 1) first, so no integer modulo (dozens of instructions) is needed. */
 static nir_def *
 address(nir_builder *b, nir_def *idx, nir_def *size, nir_def *wrap)
 {
-   nir_def *wrapped = nir_imod(b, idx, size);
-   nir_def *clamped = nir_imin(b, nir_imax(b, idx, nir_imm_int(b, 0)), nir_iadd_imm(b, size, -1));
+   nir_def *last = nir_iadd_imm(b, size, -1);
+   nir_def *wrapped = nir_bcsel(b, nir_ilt_imm(b, idx, 0), last, nir_bcsel(b, nir_ige(b, idx, size), nir_imm_int(b, 0), idx));
+   nir_def *clamped = nir_imin(b, nir_imax(b, idx, nir_imm_int(b, 0)), last);
    return nir_bcsel(b, wrap, wrapped, clamped);
 }
 
@@ -96,7 +100,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, void *data)
        coord->bit_size != 32)
       return false;
 
-   b->cursor = nir_after_instr(&tex->instr);
+   /* With uniform descriptors the condition is uniform: the hardware sample can go into the other
+    * branch (implicit derivatives stay valid). Otherwise it is kept and replaced. */
+   const bool move = !tex->texture_non_uniform && !tex->sampler_non_uniform;
+   b->cursor = move ? nir_before_instr(&tex->instr) : nir_after_instr(&tex->instr);
 
    /* Format: one of the formats the texture unit filters as nearest. */
    const struct gfx10_format *table = ac_get_gfx10_format_table(compiler_info->ac->desc_gfx_level);
@@ -146,8 +153,13 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, void *data)
       size = nir_iadd_imm(b, size, 1);
       size = nir_umax(b, nir_ushr(b, size, base_level), nir_imm_ivec3(b, 1, 1, 1));
 
+      /* Wrapped axes: reduce the coordinate to [0, 1), so the texel indices below stay in
+       * [-1, size]. */
+      nir_def *wc = nir_vec3(b, wrap[0], wrap[1], wrap[2]);
+      nir_def *uvw = nir_bcsel(b, wc, nir_ffract(b, coord), coord);
+
       /* Texel space; texel centres at integer + 0.5. */
-      nir_def *p = nir_fadd_imm(b, nir_fmul(b, coord, nir_i2f32(b, size)), -0.5);
+      nir_def *p = nir_fadd_imm(b, nir_fmul(b, uvw, nir_i2f32(b, size)), -0.5);
       nir_def *pf = nir_ffloor(b, p);
       nir_def *frac = nir_fsub(b, p, pf);
       nir_def *i0 = nir_f2i32(b, pf);
@@ -172,6 +184,11 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, void *data)
       nir_def *x01 = lerp(b, t[4], t[5], fx), *x11 = lerp(b, t[6], t[7], fx);
       nir_def *y0 = lerp(b, x00, x10, fy), *y1 = lerp(b, x01, x11, fy);
       filtered = lerp(b, y0, y1, fz);
+   }
+   if (move) {
+      nir_push_else(b, NULL);
+      nir_instr_remove(&tex->instr);
+      nir_builder_instr_insert(b, &tex->instr);
    }
    nir_pop_if(b, NULL);
    nir_def *result = nir_if_phi(b, filtered, &tex->def);
