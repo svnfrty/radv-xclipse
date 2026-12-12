@@ -1459,8 +1459,17 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
 
    image->tc_compatible_cmask = radv_image_has_cmask(image) && radv_use_tc_compat_cmask_for_image(device, image);
 
-   if (pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level < GFX12)
+   if (pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level < GFX12) {
       radv_image_init_first_mip_pipe_misaligned(device, image);
+
+      /* A storage image that is not L2-coherent: shader writes into it need the L2 flush that
+       * radv_xclipse_barrier_skips_l2 drops otherwise. */
+      if (pdev->info.xclipse_model != AC_XCLIPSE_NONE && !image->xclipse_l2_counted &&
+          (image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR) && !radv_image_is_l2_coherent(device, image, NULL)) {
+         image->xclipse_l2_counted = true;
+         p_atomic_inc(&device->xclipse_misaligned_storage_images);
+      }
+   }
 
    image->support_comp_to_single = radv_image_use_comp_to_single(device, image);
 
@@ -1501,6 +1510,9 @@ radv_destroy_image(struct radv_device *device, const VkAllocationCallbacks *pAll
 
    if ((image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR) && image->bindings[0].bo)
       radv_bo_destroy(device, &image->vk.base, image->bindings[0].bo);
+
+   if (image->xclipse_l2_counted)
+      p_atomic_dec(&device->xclipse_misaligned_storage_images);
 
    if (image->xclipse_bc6h_alt) {
       radv_destroy_image(device, NULL, image->xclipse_bc6h_alt);

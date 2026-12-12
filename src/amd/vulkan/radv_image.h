@@ -49,6 +49,8 @@ struct radv_image {
    bool exclusive;
    bool dcc_sign_reinterpret;
    bool support_comp_to_single;
+   /* Counted in radv_device::xclipse_misaligned_storage_images (radv_xclipse_barrier_skips_l2). */
+   bool xclipse_l2_counted;
 
    struct radv_image_binding bindings[3];
    bool tc_compatible_cmask;
