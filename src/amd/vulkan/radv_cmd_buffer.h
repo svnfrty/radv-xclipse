@@ -361,9 +361,11 @@ struct radv_cmd_state {
    /* Whether any images that are not L2 coherent are dirty from the CB. */
    bool rb_noncoherent_dirty;
 
-   /* Xclipse: CB/DB (and their metadata caches) were flushed and invalidated and no draw ran
-    * since, so they hold nothing. Zeroed (dirty) on begin and by radv_invalidate_state. */
-   bool rb_clean;
+   /* Xclipse: CB (DB), with its metadata cache, was flushed and invalidated and no draw ran
+    * since, so it holds nothing. Tracked apart: a pass without depth flushes only CB at its end.
+    * Zeroed (dirty) on begin and by radv_invalidate_state. */
+   bool cb_clean;
+   bool db_clean;
    /* Xclipse: a PS wait (or an EOP wait) ran and no draw since, so no VS/PS wave is in flight. A
     * PS_PARTIAL_FLUSH on an idle pipe still costs ~0.75 us on the 920. */
    bool ps_idle;

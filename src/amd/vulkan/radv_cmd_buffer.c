@@ -15470,7 +15470,8 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
    assert(cs->b->cdw <= cdw_max);
 
    /* After the flushes above: this draw may leave CB/DB dirty. */
-   cmd_buffer->state.rb_clean = false;
+   cmd_buffer->state.cb_clean = false;
+   cmd_buffer->state.db_clean = false;
    cmd_buffer->state.ps_idle = false;
 
    return true;
@@ -15580,7 +15581,8 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
    assert(!ace_cs || ace_cs->b->cdw <= ace_cdw_max);
 
    cmd_buffer->state.last_index_type = -1;
-   cmd_buffer->state.rb_clean = false;
+   cmd_buffer->state.cb_clean = false;
+   cmd_buffer->state.db_clean = false;
    cmd_buffer->state.ps_idle = false;
 
    return true;
@@ -15930,7 +15932,8 @@ radv_xclipse_emit_mesh_draw_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_
     * flush in between: mark the pipe busy here, or the VS/PS wait the next task dispatch needs
     * before it reuses the ring is dropped as idle and overwrites what these mesh shaders still read
     * (CTS mesh_shader.ext.api.draw_indirect*.with_task_shader*). */
-   cmd_buffer->state.rb_clean = false;
+   cmd_buffer->state.cb_clean = false;
+   cmd_buffer->state.db_clean = false;
    cmd_buffer->state.ps_idle = false;
 }
 
@@ -17846,15 +17849,19 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
    if (is_compute)
       cmd_buffer->state.flush_bits &= AC_BARRIER_ALL_COMPUTE;
 
-   /* Xclipse: no draw since the last full CB/DB flush, so the RB caches are empty and a CB/DB
-    * flush only buys an EOP wait. Keep the compute wait it implied. The vendor sends none either.
-    * Likewise drop VS/PS waits while no draw ran since the last one. */
-   const uint64_t rb_bits = AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB |
-                            AC_BARRIER_SYNC_AND_INV_CB_META | AC_BARRIER_SYNC_AND_INV_DB_META;
+   /* Xclipse: no draw since the last CB (DB) flush, so that cache is empty and flushing it only
+    * buys an EOP wait. Keep the compute wait it implied. The vendor sends none either. Likewise
+    * drop VS/PS waits while no draw ran since the last one. */
+   const uint64_t cb_bits = AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META;
+   const uint64_t db_bits = AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_SYNC_AND_INV_DB_META;
+   const uint64_t rb_bits = cb_bits | db_bits;
    if ((cmd_buffer->state.flush_bits & (rb_bits | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_VS)) &&
-       (cmd_buffer->state.rb_clean || cmd_buffer->state.ps_idle) && !is_compute && !radv_xclipse_rbclean_off()) {
-      if (cmd_buffer->state.rb_clean && (cmd_buffer->state.flush_bits & rb_bits)) {
-         cmd_buffer->state.flush_bits &= ~rb_bits;
+       (cmd_buffer->state.cb_clean || cmd_buffer->state.db_clean || cmd_buffer->state.ps_idle) && !is_compute &&
+       !radv_xclipse_rbclean_off()) {
+      const uint64_t clean_bits =
+         (cmd_buffer->state.cb_clean ? cb_bits : 0) | (cmd_buffer->state.db_clean ? db_bits : 0);
+      if (cmd_buffer->state.flush_bits & clean_bits) {
+         cmd_buffer->state.flush_bits &= ~clean_bits;
          cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS;
       }
       if (cmd_buffer->state.ps_idle && !(cmd_buffer->state.flush_bits & rb_bits))
@@ -17903,10 +17910,15 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
    if (cmd_buffer->state.flush_bits & AC_BARRIER_INV_L2)
       cmd_buffer->state.rb_noncoherent_dirty = false;
 
-   if (!is_compute && pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
-       (cmd_buffer->state.flush_bits & (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB)) ==
-          (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB))
-      cmd_buffer->state.rb_clean = true;
+   /* A CB flush also flushes the CB metadata caches on GFX10+ (FLUSH_AND_INV_CB_META goes with
+    * every FLUSH_AND_INV_CB_DATA_TS), a DB flush HTILE (FLUSH_AND_INV_DB_META). */
+   if (!is_compute && pdev->info.xclipse_model != AC_XCLIPSE_NONE && pdev->info.gfx_level >= GFX10 &&
+       pdev->info.gfx_level < GFX12) {
+      if (cmd_buffer->state.flush_bits & AC_BARRIER_SYNC_AND_INV_CB)
+         cmd_buffer->state.cb_clean = true;
+      if (cmd_buffer->state.flush_bits & AC_BARRIER_SYNC_AND_INV_DB)
+         cmd_buffer->state.db_clean = true;
+   }
 
    /* Every CB/DB flush and BOTTOM_OF_PIPE ends in an EOP wait, which covers PS too. */
    if (!is_compute && pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
