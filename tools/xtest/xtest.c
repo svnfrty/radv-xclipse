@@ -636,8 +636,22 @@ store_texel(const struct filter_fmt *ff, uint8_t *dst, const float *v)
    }
 }
 
+/* Expected value of a channel equal to index/4 after linear filtering at u (N texels). */
+static float
+filter_expect(float u, uint32_t N, bool repeat)
+{
+   float t = u * N - 0.5f;
+   if (!repeat) {
+      t = t < 0 ? 0 : (t > N - 1 ? N - 1 : t);
+      return t / 4.0f;
+   }
+   const float i0 = floorf(t), f = t - i0;
+   const int a = (((int)i0 % (int)N) + N) % N, b = (a + 1) % N;
+   return (a * (1.0f - f) + b * f) / 4.0f;
+}
+
 static bool
-filter_case(const struct filter_fmt *ff, bool is3d, bool *ran)
+filter_case(const struct filter_fmt *ff, bool is3d, bool repeat, bool *ran)
 {
    *ran = false;
    VkFormatProperties fp;
@@ -669,18 +683,21 @@ filter_case(const struct filter_fmt *ff, bool is3d, bool *ran)
                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
              img_upload(&im, data, (size_t)N * N * D * ff->bpp);
    free(data);
+   const VkSamplerAddressMode am = repeat ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
    VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR,
-                             .minFilter = VK_FILTER_LINEAR,
-                             .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                             .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                             .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                             .maxLod = 0.25f};
+                             .minFilter = VK_FILTER_LINEAR, .addressModeU = am, .addressModeV = am,
+                             .addressModeW = am, .maxLod = 0.25f};
    if (ok && vkCreateSampler(C.dev, &si, NULL, &smp) != VK_SUCCESS)
       ok = failf("vkCreateSampler");
    /* Points: texel centres are (i + 0.5) / N. Halfway between texel 1 and 2 = 0.5. */
-   const float pts[][3] = {{0.5f, 0.375f, 0.5f}, {0.25f, 0.5f, 0.5f}, {0.4375f, 0.4375f, 0.4375f},
-                           {0.625f, 0.625f, 0.625f}};
-   const uint32_t n = ARRAY_LEN(pts);
+   static const float clamp_pts[][3] = {{0.5f, 0.375f, 0.5f}, {0.25f, 0.5f, 0.5f},
+                                        {0.4375f, 0.4375f, 0.4375f}, {0.625f, 0.625f, 0.625f}};
+   /* Repeat: across the wrap seam (u = 0 and 1 sit between the last and the first texel) and
+    * outside [0, 1]. */
+   static const float repeat_pts[][3] = {{1.0f, 0.5f, 2.25f}, {-0.0625f, 1.375f, 0.5f},
+                                         {3.5625f, -1.6875f, 0.125f}, {0.03125f, 0.96875f, -0.5f}};
+   const float(*pts)[3] = repeat ? repeat_pts : clamp_pts;
+   const uint32_t n = 4;
    ok = ok && buf_create(&in, n * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
         buf_create(&out, n * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
    if (ok) {
@@ -701,19 +718,16 @@ filter_case(const struct filter_fmt *ff, bool is3d, bool *ran)
          /* Expected: x/4 etc. are linear in the texel index, so filtering gives coord*N - 0.5
           * scaled back: (u*N - 0.5) / 4 for a channel equal to index/4. */
          float ex[3];
-         for (int a = 0; a < 3; a++) {
-            float t = pts[i][a] * N - 0.5f;
-            t = t < 0 ? 0 : (t > N - 1 ? N - 1 : t);
-            ex[a] = t / 4.0f;
-         }
+         for (int a = 0; a < 3; a++)
+            ex[a] = filter_expect(pts[i][a], a < 2 || is3d ? N : 1, repeat);
          unsigned chk = ff->comps < 3 ? ff->comps : 3;
          if (!is3d && chk > 2)
             chk = 2;
          for (unsigned a = 0; a < chk; a++) {
             if (fabsf(o[i * 4 + a] - ex[a]) > tol)
-               ok = failf("%s %s: linear sample at (%.4f,%.4f,%.4f) channel %u = %.5f, expected "
+               ok = failf("%s %s%s: linear sample at (%.4f,%.4f,%.4f) channel %u = %.5f, expected "
                           "%.5f (%s)%s",
-                          ff->name, is3d ? "3D" : "2D", pts[i][0], pts[i][1], pts[i][2], a,
+                          ff->name, is3d ? "3D" : "2D", repeat ? " repeat" : "", pts[i][0], pts[i][1], pts[i][2], a,
                           o[i * 4 + a], ex[a],
                           fabsf(fmodf(o[i * 4 + a] * 4.0f, 1.0f)) < 1e-4f ? "snapped: nearest" : "off",
                           linear ? ", and the format advertises FILTER_LINEAR" : "");
@@ -753,13 +767,16 @@ test_filter_linear(void)
             if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
                continue;
          }
-         if (!filter_case(&fmts[i], is3d, &r)) {
-            char keep[512];
-            snprintf(keep, sizeof(keep), "%s", fail_msg);
-            ok = false;
-            printf("    %s\n", keep);
+         /* Repeat on 3D only: the driver's lowering emulates the wrap there. */
+         for (int repeat = 0; repeat < 1 + is3d; repeat++) {
+            if (!filter_case(&fmts[i], is3d, repeat, &r)) {
+               char keep[512];
+               snprintf(keep, sizeof(keep), "%s", fail_msg);
+               ok = false;
+               printf("    %s\n", keep);
+            }
+            ran += r;
          }
-         ran += r;
       }
    vlog("%u format/dimension cases sampled\n", ran);
    return ok ? true : failf("see the lines above");
