@@ -127,6 +127,7 @@ its timings are not): the time it saves on each driver shows which part a gap co
 | `GB_RTT_NOREAD` | rtt: the attachment-to-texture barrier at the end of each pass |
 | `GB_RTT_NODRAW` | rtt: the 8 draws of each pass (pass overhead alone) |
 | `GB_BLOOM_NOBARRIER` | deferred: the barriers between the bloom dispatches |
+| `GB_POST_SKIP=bits` | deferred post: 1 the LUT sample, 2 the HDR read, 4 the bloom read |
 
 `HOST=1 tools/gamebench/build.sh` builds a PC binary; `./out/gamebench-host -L` runs it on the
 desktop driver through the system loader.

@@ -928,6 +928,15 @@ bc_case_run(const struct bc_case *bc)
          bc4_decode(blk, r);
          for (int i = 0; i < 16; i++)
             dec[i][0] = r[i], dec[i][1] = 0, dec[i][2] = 0, dec[i][3] = 255;
+      } else if (bc->fmt == VK_FORMAT_BC5_UNORM_BLOCK) {
+         /* Two BC4 blocks: red, then green. */
+         for (unsigned i = 0; i < 16; i++)
+            blk[i] = RND();
+         uint8_t r[16], g[16];
+         bc4_decode(blk, r);
+         bc4_decode(blk + 8, g);
+         for (int i = 0; i < 16; i++)
+            dec[i][0] = r[i], dec[i][1] = g[i], dec[i][2] = 0, dec[i][3] = 255;
       } else {
          int e0[4], e1[4];
          unsigned idx[16];
@@ -963,20 +972,22 @@ bc_case_run(const struct bc_case *bc)
    }
    if (ok) {
       const float *o = out.map;
-      int worst = 0, wi = 0, wc = 0;
+      int worst = 0, wi = 0, wc = 0, zeros = 0;
       double sum = 0;
-      unsigned nch = bc->fmt == VK_FORMAT_BC4_UNORM_BLOCK ? 1 : 3;
+      unsigned nch = bc->fmt == VK_FORMAT_BC4_UNORM_BLOCK ? 1 : bc->fmt == VK_FORMAT_BC5_UNORM_BLOCK ? 2 : 3;
       for (uint32_t i = 0; i < W * H; i++)
          for (unsigned c = 0; c < nch; c++) {
             int got = (int)lrintf(o[i * 4 + c] * 255.0f);
             int d = abs(got - expect[i][c]);
+            zeros += got == 0;
             sum += d;
             if (d > worst)
                worst = d, wi = i, wc = c;
          }
       float mean = (float)(sum / (W * H * nch));
-      vlog("%s: channel error worst %d/255, mean %.2f/255 (tolerance %d, %.1f)\n", bc->name, worst,
-           mean, bc->tol, bc->mean_tol);
+      vlog("%s: channel error worst %d/255, mean %.2f/255 (tolerance %d, %.1f); %d of %u values 0, first "
+           "texel (%.3f %.3f %.3f %.3f)\n",
+           bc->name, worst, mean, bc->tol, bc->mean_tol, zeros, W * H * nch, o[0], o[1], o[2], o[3]);
       if (mean > bc->mean_tol)
          ok = failf("%s: mean channel error %.2f/255 > %.1f", bc->name, mean, bc->mean_tol);
       else if (worst > bc->tol)
@@ -1004,6 +1015,7 @@ test_bc_decode(void)
    static const struct bc_case cases[] = {
       {VK_FORMAT_BC1_RGB_UNORM_BLOCK, "BC1", 8, 8, 2.0f},
       {VK_FORMAT_BC4_UNORM_BLOCK, "BC4", 8, 16, 3.0f},
+      {VK_FORMAT_BC5_UNORM_BLOCK, "BC5", 16, 16, 3.0f},
       {VK_FORMAT_BC7_UNORM_BLOCK, "BC7 (mode 6)", 16, 72, 12.0f},
    };
    bool ok = true;
@@ -1743,7 +1755,7 @@ static const struct {
 } tests[] = {
    {"scissor_tiles", test_scissor_tiles, "scissored per-tile draws stay inside their tile (24d4052)"},
    {"filter_linear", test_filter_linear, "linear filtering of 32-bit float / 16-bit formats, 3D LUTs (c6876df)"},
-   {"bc_decode", test_bc_decode, "BC1/BC4/BC7 emulation against a CPU decoder"},
+   {"bc_decode", test_bc_decode, "BC1/BC4/BC5/BC7 emulation against a CPU decoder"},
    {"subgroup64", test_subgroup64, "subgroup shuffles across wave halves, reductions"},
    {"mesh_shader", test_mesh_shader, "VK_EXT_mesh_shader draws (cc87fdf)"},
    {"bench_marker", bench_marker, "benchmark: VK_AMD_buffer_marker after every draw (run only when named)"},

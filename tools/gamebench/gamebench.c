@@ -836,6 +836,7 @@ set_viewport(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
  *   GB_RTT_LOAD         rtt: load instead of clear at the start of each pass
  *   GB_RTT_NOREAD       rtt: no attachment-to-texture barrier at the end of each pass
  *   GB_RTT_NODRAW       rtt: the passes without their 8 draws (pass overhead alone)
+ *   GB_POST_SKIP=bits   deferred post: 1 no LUT sample, 2 no HDR read, 4 no bloom read
  *   GB_BLOOM_NOBARRIER  deferred: no barrier between the bloom dispatches (the last one stays) */
 static bool
 gb_flag(const char *name)
@@ -1481,7 +1482,12 @@ setup_deferred(void)
        !set_alloc(&F.post_set, F.post_dsl))
       return false;
    {
-      struct gfx_desc d = {.layout = F.post_layout, .color = {VK_FORMAT_R8G8B8A8_UNORM}, .ncolor = 1};
+      /* GB_POST_SKIP drops reads from the tonemap (spec constant 0, see tonemap.frag). */
+      const char *skip = getenv("GB_POST_SKIP");
+      struct gfx_desc d = {.layout = F.post_layout,
+                           .color = {VK_FORMAT_R8G8B8A8_UNORM},
+                           .ncolor = 1,
+                           .alu = skip ? atoi(skip) & 7 : 0};
       GFX_SHADERS(d, spv_fullscreen_vert, spv_tonemap_frag);
       if (!gfx_create(&F.tonemap, &d))
          return false;
