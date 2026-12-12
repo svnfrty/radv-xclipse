@@ -14,12 +14,31 @@ the runtime switches and everything else about the driver, see the
 Packages are on the [Releases](https://github.com/svnfrty/radv-xclipse/releases) page: import the
 zip in an emulator that loads custom Vulkan drivers.
 
+> [!NOTE]
+> This is the **`debug`** branch: the development branch, with the same fixes as
+> [`main`](https://github.com/svnfrty/radv-xclipse/tree/main) plus the test tools and the debugging
+> instrumentation (see [What this branch adds](#what-this-branch-adds)). New fixes land here first
+> and move to `main` once tested. To play, use `main` or a release.
+
 ## Changes over upstream
 
-This branch is upstream v1.9.5 (Mesa 27.0.0-devel) as it is, for now. The fixes for the 960 are
-being developed on the [`debug`](https://github.com/svnfrty/radv-xclipse/tree/debug) branch: software
-fp64 for double-precision subgroup reductions (which hang the 960), faster task-shader draws and the
-ring wait they lost in v1.9.5, faster 3D LUT filtering and cheaper barriers.
+Based on upstream v1.9.5 (Mesa 27.0.0-devel):
+
+| Change | Effect |
+|---|---|
+| Double-precision subgroup reductions and scans go through software fp64 | `subgroupAdd`, `subgroupMin` and the other reductions and scans on doubles reached the hardware f64 instructions, which hang the 960 |
+| Emulated task draws rotate through the task ring | back-to-back task-shader draws take 5-7 µs each instead of 32 µs: the GPU waits only when the ring wraps around, not between every draw |
+| Task draws wait for the ring again | upstream's flush skipping dropped the wait between the parts of one large task draw, so a part could overwrite data the previous one was still reading (flaky CTS `mesh_shader` failures with task shaders) |
+| Software fp64: converting a double to a double is a copy | a double that went through a float round trip came back as garbage (only its low half was read) |
+| Faster 3D LUT filtering | colour grading through a float lookup table (Bloodborne) costs a third of what it did: 8 texture fetches per pixel instead of 9, and no integer division |
+| Barriers after compute writes skip the L2 cache flush | a compute-to-compute barrier takes about 10 µs instead of 19, like Samsung's driver: bloom and other compute chains run about 11% faster |
+| Colour and depth caches are tracked apart | a render pass without a depth target no longer leaves every later barrier paying a full GPU drain: chains of small render-to-texture passes (emulators) run 18% faster, a deferred frame 9% |
+
+Switches for the last three, to rule them out when something renders wrong (environment variable,
+or `setprop` on Android): `RADV_XCLIPSE_FILTER3D=0` (`debug.radv_xclipse_filter3d 0`) turns the
+LUT filtering off, `RADV_XCLIPSE_BARRIER_L2=0` (`debug.radv_xclipse_barrier_l2 0`) restores the L2
+flushes, and `RADV_XCLIPSE_RBCLEAN=0` (`debug.radv_xclipse_rbclean 0`) restores every colour and
+depth cache flush.
 
 Earlier fixes from this fork, now part of upstream: the S26's gralloc buffers (the driver failed to
 start on the S26 without it), the checkerboard lighting (`ALTERNATE_RBS_PER_TILE` off), and the
@@ -28,13 +47,46 @@ colour banding of 3D lookup tables in nearest-only float formats (Bloodborne's c
 ## Testing
 
 Every change is tested on the Galaxy S26 before it is published: the Khronos Vulkan CTS suites it
-touches (the whole `mesh_shader` suite for the task changes, compared with the previous release),
-this fork's regression tests and game-like benchmarks against upstream's release and Samsung's
-driver. The test tools and debugging instrumentation are on the
-[`debug`](https://github.com/svnfrty/radv-xclipse/tree/debug) branch.
+touches, compared with the previous build (the whole `mesh_shader` suite for the task changes; for
+the barrier and cache changes about 190,000 cases of synchronization, memory model, render passes,
+dynamic rendering, clears, blits, resolves and depth), this fork's regression tests and game-like
+benchmarks against upstream's release and Samsung's driver, with the tools on this branch.
 
-Known problem on the 960: ray tracing is exposed but hangs the GPU and can crash the phone, so turn
-ray tracing settings off in games.
+Known problems on the 960:
+
+- Ray tracing is exposed but hangs the GPU and can crash the phone, so turn ray tracing settings
+  off in games.
+- Some multisampled render passes resolve wrongly: about 400 CTS cases in
+  `renderpasses.*.suballocation.multisample*` fail, as they do with upstream's code.
+
+## What this branch adds
+
+Nothing here changes what the driver does unless you turn it on.
+
+- **Test tools** in [`tools/`](tools/README.md), all run from a Linux PC against the phone over
+  `adb`, without root:
+  - `xtest`: this fork's regression tests (scissor tiles, 3D LUT filtering, DCC readback, BC
+    decoding, subgroups, mesh and task shaders, fp64, AHardwareBuffer import);
+  - `gamebench`: game-like scenarios (draw calls, deferred lighting with bloom and a LUT tonemap,
+    render-to-texture chains, MSAA) timed in GPU cycles, compared across driver builds, environment
+    settings and Samsung's driver;
+  - `cts`: builds and runs Khronos Vulkan CTS suites on the phone and compares runs;
+  - `perf`: per-frame flamegraphs from Perfetto traces.
+- **Profiling build:** `PERFETTO=1 ./build.sh` adds the Perfetto SDK and trace scopes to the driver,
+  and a layer that traces every Vulkan call (`setprop debug.radv_xclipse_ptrace 1`).
+- **Debugging switches** (environment variable `RADV_XCLIPSE_*`, or `setprop debug.radv_xclipse_*`
+  on Android; the logs go to logcat):
+  - `fmtlog`: logs each colour target setup, 3D and wide image view and sampler filter, with the
+    fragment shader hash;
+  - `rb`, `rbva`, `rbchain`: read attachments and bound buffers back after chosen draws, into the
+    app's cache folder;
+  - `shlog`, `skip`, `skiprange`, `trace`, `watch`, `fullsync`, `nodbt`, `nozlight`, `sc`: log,
+    skip or isolate draws (`fullsync` waits for the GPU and flushes every cache after each draw);
+  - `swmode`, `gb`, `novcc`, `nomad16`: surface swizzle modes, guard band, VCC and 16-bit multiply
+    experiments (`swmode` 4 and 5 break depth-stencil and stop games);
+  - `dump`: hex dump of chosen shaders; `no_markers`: no debug markers in command buffers.
+
+The commits that only add tools or instrumentation start with `Tools:`, `gamebench:` or `Debug:`.
 
 ## Disclaimer
 
