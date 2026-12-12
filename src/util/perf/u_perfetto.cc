@@ -116,6 +116,19 @@ util_perfetto_trace_end(void)
 }
 
 void
+util_perfetto_trace_begin_static(const char *name)
+{
+   TRACE_EVENT_BEGIN(UTIL_PERFETTO_CATEGORY_DEFAULT_STR, perfetto::StaticString{name});
+}
+
+void
+util_perfetto_trace_end_static(void)
+{
+   TRACE_EVENT_END(UTIL_PERFETTO_CATEGORY_DEFAULT_STR);
+   util_perfetto_update_tracing_state();
+}
+
+void
 util_perfetto_trace_begin_flow(const char *fname, uint64_t id)
 {
    TRACE_EVENT_BEGIN(

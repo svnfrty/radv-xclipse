@@ -40,6 +40,9 @@ radv_entrypoints_gen_command += [
 
   # Command buffer annotation layer entrypoints
   '--device-prefix', 'annotate',
+
+  # Perfetto CPU slice per Vulkan call (debug.radv_xclipse_ptrace)
+  '--device-prefix', 'ptrace',
 ]
 
 radv_entrypoints = custom_target(
@@ -47,6 +50,17 @@ radv_entrypoints = custom_target(
   input : [vk_entrypoints_gen, vk_api_xml],
   output : ['radv_entrypoints.h', 'radv_entrypoints.c'],
   command : radv_entrypoints_gen_command,
+  depend_files : vk_entrypoints_gen_depend_files,
+)
+
+radv_ptrace_layer = custom_target(
+  'radv_ptrace_layer',
+  input : ['layers/radv_ptrace_layer_gen.py', vk_api_xml],
+  output : 'radv_ptrace_layer.c',
+  command : [
+    prog_python, '@INPUT0@', '--import-path', join_paths(dir_source_root, 'src/vulkan/util'),
+    '--xml', '@INPUT1@', '--beta', with_vulkan_beta.to_string(), '--out', '@OUTPUT@',
+  ],
   depend_files : vk_entrypoints_gen_depend_files,
 )
 
@@ -322,7 +336,7 @@ endif
 
 libvulkan_radeon = shared_library(
   'vulkan_radeon',
-  [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer],
+  [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer, radv_ptrace_layer],
   vs_module_defs : vulkan_api_def,
   include_directories : [
     inc_include, inc_src, inc_amd, inc_amd_common, inc_amd_common_llvm,

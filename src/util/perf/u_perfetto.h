@@ -88,6 +88,13 @@ void util_perfetto_trace_begin(const char *name);
 
 void util_perfetto_trace_end(void);
 
+/* For hot paths (a slice per Vulkan call): `name` must be a string literal or otherwise live for
+ * the whole process, so it is interned (sent once per session), and the timestamp is the SDK's own
+ * (BOOTTIME, delta-encoded) instead of an explicit one: a few bytes per event instead of ~40. */
+void util_perfetto_trace_begin_static(const char *name);
+
+void util_perfetto_trace_end_static(void);
+
 void util_perfetto_trace_begin_flow(const char *fname, uint64_t id);
 
 void util_perfetto_counter_set(const char *name, double value);
@@ -130,6 +137,16 @@ util_perfetto_trace_begin(const char *name)
 
 static inline void
 util_perfetto_trace_end(void)
+{
+}
+
+static inline void
+util_perfetto_trace_begin_static(const char *name)
+{
+}
+
+static inline void
+util_perfetto_trace_end_static(void)
 {
 }
 

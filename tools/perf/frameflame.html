@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>radv-xclipse per-frame flamegraph</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-0: #f6f6f6;
+  --surface-1: #ffffff;
+  --border: #e2e2e2;
+  --grid: #ececec;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --text-on-fill: #191919;
+  --bar: #84b9f3;
+  --bar-sel: #1b64be;
+  --ref: #9c9c9c;
+  --cat-vk: #257de0;
+  --cat-drv: #f47230;
+  --cat-on: #00b894;
+  --cat-app: #f2a600;
+  --cat-off: #d4d4d4;
+  --cat-thread: #bdbdbd;
+  --hl: #191919;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-0: #111111;
+    --surface-1: #191919;
+    --border: #2e2e2e;
+    --grid: #262626;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --text-on-fill: #101010;
+    --bar: #1757ac;
+    --bar-sel: #84b9f3;
+    --ref: #6b6b6b;
+    --cat-vk: #338ced;
+    --cat-drv: #e76624;
+    --cat-on: #00a888;
+    --cat-app: #d28e05;
+    --cat-off: #3a3a3a;
+    --cat-thread: #555555;
+    --hl: #efefef;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 13px/1.4 system-ui, sans-serif; }
+.viz-root { background: var(--surface-0); color: var(--text-primary); min-height: 100vh; padding: 16px 20px 40px; }
+h1 { font-size: 16px; margin: 0 0 2px; font-weight: 600; }
+.sub { color: var(--text-secondary); margin-bottom: 12px; }
+.tiles { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; min-width: 110px; }
+.tile .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .l { color: var(--text-secondary); font-size: 12px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+.card h2 { font-size: 13px; margin: 0 0 6px; font-weight: 600; }
+.controls { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; color: var(--text-secondary); }
+.controls input[type=search] { background: var(--surface-0); color: var(--text-primary); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; width: 220px; }
+button { background: var(--surface-0); color: var(--text-primary); border: 1px solid var(--border); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+canvas { display: block; width: 100%; }
+#chart { height: 150px; cursor: crosshair; }
+#flame { cursor: pointer; }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--text-secondary); font-size: 12px; margin: 4px 0 8px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+#tip { position: fixed; pointer-events: none; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.18); display: none; max-width: 520px; z-index: 10; }
+#tip b { font-weight: 600; }
+#tip .m { color: var(--text-secondary); }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 3px 8px; border-bottom: 1px solid var(--grid); }
+th { color: var(--text-secondary); font-weight: 500; }
+td.n { text-align: right; }
+.crumbs { color: var(--text-secondary); margin-bottom: 4px; min-height: 18px; }
+.crumbs a { color: var(--text-primary); cursor: pointer; text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <h1 id="title">Per-frame flamegraph</h1>
+  <div class="sub" id="subtitle"></div>
+  <div class="tiles" id="tiles"></div>
+
+  <div class="card">
+    <h2>Frame time (ms)</h2>
+    <div class="controls">
+      <span>Click a frame, or drag across several to average them. ← / → step frames.</span>
+      <button id="worst">Worst frame</button>
+      <button id="all">All frames</button>
+    </div>
+    <canvas id="chart"></canvas>
+  </div>
+
+  <div class="card">
+    <h2 id="ftitle">Flamegraph</h2>
+    <div class="controls">
+      <input type="search" id="search" placeholder="Highlight name (e.g. vkQueueSubmit)">
+      <label><input type="checkbox" id="idle"> show idle (app: off CPU)</label>
+      <span id="searchres"></span>
+    </div>
+    <div class="legend">
+      <span><i style="background:var(--cat-vk)"></i>Vulkan call</span>
+      <span><i style="background:var(--cat-drv)"></i>driver internals</span>
+      <span><i style="background:var(--cat-on)"></i>[on CPU] self time</span>
+      <span><i style="background:var(--cat-app)"></i>[app: on CPU] game code</span>
+      <span><i style="background:var(--cat-off)"></i>off CPU (waiting)</span>
+      <span><i style="background:var(--cat-thread)"></i>thread</span>
+    </div>
+    <div class="crumbs" id="crumbs"></div>
+    <canvas id="flame"></canvas>
+  </div>
+
+  <div class="card">
+    <h2>Top self time in the selection (per frame)</h2>
+    <table id="top"><thead><tr><th>Name</th><th>Thread</th><th class="n">ms / frame</th><th class="n">% of frame</th></tr></thead><tbody></tbody></table>
+  </div>
+</div>
+<div id="tip"></div>
+
+<script>
+const DATA = /*__DATA__*/null;
+
+const css = n => getComputedStyle(document.querySelector('.viz-root')).getPropertyValue(n).trim();
+const $ = id => document.getElementById(id);
+const fmt = ns => (ns / 1e6).toFixed(ns < 1e6 ? 3 : 2);
+const tip = $('tip');
+function showTip(e, html) {
+  tip.innerHTML = html; tip.style.display = 'block';
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = e.clientX + 14, y = e.clientY + 14;
+  if (x + w > innerWidth - 8) x = e.clientX - w - 14;
+  if (y + h > innerHeight - 8) y = e.clientY - h - 14;
+  tip.style.left = x + 'px'; tip.style.top = y + 'px';
+}
+const hideTip = () => { tip.style.display = 'none'; };
+const esc = s => s.replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[c]));
+
+const frames = DATA.frames, names = DATA.names, paths = DATA.paths;
+const depthOf = new Int32Array(paths.length);
+for (let i = 0; i < paths.length; i++) depthOf[i] = paths[i][0] < 0 ? 0 : depthOf[paths[i][0]] + 1;
+const threadOf = new Int32Array(paths.length);
+for (let i = 0; i < paths.length; i++) threadOf[i] = paths[i][0] < 0 ? i : threadOf[paths[i][0]];
+
+// ---------------------------------------------------------------- header
+$('title').textContent = 'Per-frame flamegraph: ' + DATA.process;
+$('subtitle').textContent = DATA.trace + ' · frames from ' + DATA.frame_source + ' · ' +
+  DATA.slice_count.toLocaleString() + ' driver slices' + (DATA.have_sched ? '' : ' · no scheduler data (on/off CPU split unavailable)');
+const durs = frames.map(f => f.dur).sort((a, b) => a - b);
+const pct = p => durs.length ? durs[Math.min(durs.length - 1, Math.floor(p * durs.length))] : 0;
+const tiles = [
+  [frames.length, 'frames'],
+  [fmt(pct(0.5)) + ' ms', 'median'],
+  [(1e9 / (pct(0.5) || 1)).toFixed(1), 'fps at median'],
+  [fmt(pct(0.95)) + ' ms', '95th percentile'],
+  [fmt(durs[durs.length - 1] || 0) + ' ms', 'worst'],
+];
+$('tiles').innerHTML = tiles.map(t => `<div class="tile"><div class="v">${t[0]}</div><div class="l">${t[1]}</div></div>`).join('');
+
+// ---------------------------------------------------------------- selection
+let selA = 0, selB = 0;   // inclusive frame range
+let zoom = -1;            // path id zoomed into, -1 = root
+function setSel(a, b) {
+  selA = Math.max(0, Math.min(a, b)); selB = Math.min(frames.length - 1, Math.max(a, b));
+  zoom = -1; drawChart(); buildTree(); drawFlame(); drawTop();
+}
+
+// ---------------------------------------------------------------- frame chart
+const chart = $('chart');
+let chartGeom = null;
+function drawChart() {
+  const dpr = devicePixelRatio || 1, W = chart.clientWidth, H = chart.clientHeight;
+  chart.width = W * dpr; chart.height = H * dpr;
+  const g = chart.getContext('2d'); g.scale(dpr, dpr);
+  const padL = 40, padB = 18, padT = 6, w = W - padL - 6, h = H - padB - padT;
+  const maxv = Math.max(pct(0.99) * 1.15, 34e6);
+  const n = frames.length, bw = w / Math.max(1, n);
+  chartGeom = {padL, w, bw, n};
+  g.font = '11px system-ui'; g.fillStyle = css('--text-secondary'); g.textAlign = 'right';
+  for (const ms of [16.67, 33.33, 50, 66.67, 100]) {
+    if (ms * 1e6 > maxv) break;
+    const y = padT + h - ms * 1e6 / maxv * h;
+    g.strokeStyle = css('--grid'); g.lineWidth = 1; g.beginPath(); g.moveTo(padL, y + .5); g.lineTo(padL + w, y + .5); g.stroke();
+    g.fillText(ms.toFixed(ms % 1 ? 1 : 0), padL - 6, y + 4);
+  }
+  const gap = bw >= 5 ? 2 : (bw >= 3 ? 1 : 0);
+  for (let i = 0; i < n; i++) {
+    const v = Math.min(frames[i].dur, maxv), bh = Math.max(1, v / maxv * h);
+    g.fillStyle = (i >= selA && i <= selB) ? css('--bar-sel') : css('--bar');
+    const x = padL + i * bw, y = padT + h - bh, ww = Math.max(1, bw - gap);
+    g.beginPath();
+    if (g.roundRect && ww >= 6) g.roundRect(x, y, ww, bh, [Math.min(4, ww / 2), Math.min(4, ww / 2), 0, 0]); else g.rect(x, y, ww, bh);
+    g.fill();
+  }
+  g.strokeStyle = css('--ref'); g.beginPath(); g.moveTo(padL, padT + h + .5); g.lineTo(padL + w, padT + h + .5); g.stroke();
+  g.textAlign = 'left'; g.fillStyle = css('--text-secondary');
+  g.fillText('frame ' + 0, padL, H - 4); g.textAlign = 'right'; g.fillText('frame ' + (n - 1), padL + w, H - 4);
+}
+const frameAt = e => {
+  const r = chart.getBoundingClientRect(), x = e.clientX - r.left - chartGeom.padL;
+  return Math.max(0, Math.min(chartGeom.n - 1, Math.floor(x / chartGeom.bw)));
+};
+let dragFrom = null;
+chart.addEventListener('mousedown', e => { dragFrom = frameAt(e); });
+chart.addEventListener('mouseup', e => { if (dragFrom !== null) setSel(dragFrom, frameAt(e)); dragFrom = null; });
+chart.addEventListener('mousemove', e => {
+  const i = frameAt(e), f = frames[i];
+  if (dragFrom !== null) { selA = Math.min(dragFrom, i); selB = Math.max(dragFrom, i); drawChart(); }
+  showTip(e, `<b>Frame ${i}</b><br>${fmt(f.dur)} ms <span class="m">(${(1e9 / f.dur).toFixed(1)} fps)</span><br><span class="m">at +${(f.ts / 1e9).toFixed(3)} s</span>`);
+});
+chart.addEventListener('mouseleave', hideTip);
+// Worst = longest frame; among equal ones (fixed windows) the one with the most busy thread time.
+const busy = frames.map(f => f.items.reduce((s, [p, v]) => names[paths[p][1]].includes('off CPU') ? s : s + v, 0));
+const worstFrame = () => { let w = 0; frames.forEach((f, i) => { if (f.dur > frames[w].dur || (f.dur === frames[w].dur && busy[i] > busy[w])) w = i; }); return w; };
+$('worst').onclick = () => { const w = worstFrame(); setSel(w, w); };
+$('all').onclick = () => setSel(0, frames.length - 1);
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === 'ArrowRight') setSel(selA + 1, selA + 1);
+  if (e.key === 'ArrowLeft') setSel(selA - 1, selA - 1);
+  if (e.key === 'Escape') { zoom = -1; drawFlame(); }
+});
+
+// ---------------------------------------------------------------- tree
+let total, selfv, kids, nsel;
+function buildTree() {
+  nsel = selB - selA + 1;
+  selfv = new Float64Array(paths.length); total = new Float64Array(paths.length);
+  const showIdle = $('idle').checked;
+  for (let f = selA; f <= selB; f++)
+    for (const [p, v] of frames[f].items) {
+      if (!showIdle && names[paths[p][1]] === '[app: off CPU]') continue;
+      selfv[p] += v / nsel;
+    }
+  for (let i = paths.length - 1; i >= 0; i--) total[i] += selfv[i];
+  // Paths are interned parents-first, so children have larger ids: one reverse pass rolls up.
+  for (let i = paths.length - 1; i >= 0; i--) if (paths[i][0] >= 0) total[paths[i][0]] += total[i];
+  kids = new Map();
+  for (let i = 0; i < paths.length; i++) {
+    if (total[i] <= 0) continue;
+    const par = paths[i][0];
+    if (!kids.has(par)) kids.set(par, []);
+    kids.get(par).push(i);
+  }
+  for (const a of kids.values()) a.sort((x, y) => total[y] - total[x]);
+}
+
+function category(p) {
+  const n = names[paths[p][1]];
+  if (depthOf[p] === 0) return '--cat-thread';
+  if (n === '[on CPU]') return '--cat-on';
+  if (n === '[app: on CPU]') return '--cat-app';
+  if (n === '[off CPU]' || n === '[app: off CPU]') return '--cat-off';
+  if (n.startsWith('vk')) return '--cat-vk';
+  return '--cat-drv';
+}
+
+// ---------------------------------------------------------------- flamegraph (icicle, top-down)
+const flame = $('flame');
+let boxes = [];
+const ROW = 20;
+function drawFlame() {
+  const frameNs = frames.slice(selA, selB + 1).reduce((s, f) => s + f.dur, 0) / nsel;
+  $('ftitle').textContent = (selA === selB ? `Frame ${selA}` : `Frames ${selA}–${selB} (average per frame)`) +
+    ` · ${fmt(frameNs)} ms`;
+  const roots = (kids.get(-1) || []);
+  const rootTotal = roots.reduce((s, r) => s + total[r], 0);
+  // Zoom: draw the zoomed node's ancestors as full-width rows, then its subtree.
+  let chain = [];
+  for (let p = zoom; p >= 0; p = paths[p][0]) chain.unshift(p);
+  let maxDepth = 0;
+  for (let i = 0; i < paths.length; i++) if (total[i] > 0) maxDepth = Math.max(maxDepth, depthOf[i]);
+  const dpr = devicePixelRatio || 1, W = flame.clientWidth, H = (maxDepth + 2) * ROW + 4;
+  flame.style.height = H + 'px'; flame.width = W * dpr; flame.height = H * dpr;
+  const g = flame.getContext('2d'); g.scale(dpr, dpr);
+  g.font = '12px system-ui'; g.textBaseline = 'middle';
+  boxes = [];
+  const q = $('search').value.trim().toLowerCase();
+  let matched = 0;
+  const box = (p, x, y, w, label, val) => {
+    const c = category(p);
+    g.fillStyle = css(c);
+    g.beginPath(); if (g.roundRect) g.roundRect(x + 1, y + 1, Math.max(0.5, w - 2), ROW - 2, 3); else g.rect(x + 1, y + 1, w - 2, ROW - 2); g.fill();
+    const hit = q && label.toLowerCase().includes(q);
+    if (hit) { g.strokeStyle = css('--hl'); g.lineWidth = 2; g.stroke(); }
+    if (w > 30) {
+      g.fillStyle = (c === '--cat-thread' || c === '--cat-off') ? css('--text-primary') : css('--text-on-fill');
+      let t = label + ' ' + fmt(val) + ' ms';
+      const maxw = w - 8;
+      if (g.measureText(t).width > maxw) t = label;
+      while (t.length > 1 && g.measureText(t).width > maxw) t = t.slice(0, -2) + '…';
+      g.fillText(t, x + 5, y + ROW / 2);
+    }
+    boxes.push({p, x, y, w, val});
+  };
+  // Row 0: the selection itself.
+  const selLabel = (selA === selB ? `frame ${selA}` : `frames ${selA}–${selB}`) + ' (all threads)';
+  g.fillStyle = css('--cat-thread');
+  g.beginPath(); g.rect(1, 1, W - 2, ROW - 2); g.fill();
+  g.fillStyle = css('--text-primary'); g.fillText(selLabel + ' · ' + fmt(rootTotal) + ' ms thread time', 6, ROW / 2);
+  boxes.push({p: -1, x: 0, y: 0, w: W, val: rootTotal});
+  let y = ROW;
+  for (const p of chain.slice(0, -1)) { box(p, 0, y, W, names[paths[p][1]], total[p]); y += ROW; }
+  const layout = (list, x0, w0, yy, scale) => {
+    let x = x0;
+    for (const p of list) {
+      const w = total[p] * scale;
+      if (w < 0.4) break;
+      if (q && names[paths[p][1]].toLowerCase().includes(q)) matched++;
+      box(p, x, yy, w, names[paths[p][1]], total[p]);
+      layout(kids.get(p) || [], x, w, yy + ROW, scale);
+      x += w;
+    }
+  };
+  if (zoom >= 0) { const s = W / (total[zoom] || 1); layout([zoom], 0, W, y, s); }
+  else layout(roots, 0, W, y, W / (rootTotal || 1));
+  $('searchres').textContent = q ? `${matched} visible match${matched === 1 ? '' : 'es'}` : '';
+  const cr = $('crumbs');
+  cr.innerHTML = zoom >= 0 ? `zoomed: ${chain.map(p => esc(names[paths[p][1]])).join(' › ')} · <a id="unzoom">reset zoom</a> (Esc)` : 'click a box to zoom';
+  if (zoom >= 0) $('unzoom').onclick = () => { zoom = -1; drawFlame(); };
+}
+const boxAt = e => {
+  const r = flame.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  for (let i = boxes.length - 1; i >= 0; i--) { const b = boxes[i]; if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + ROW) return b; }
+  return null;
+};
+flame.addEventListener('mousemove', e => {
+  const b = boxAt(e); if (!b) return hideTip();
+  if (b.p < 0) return showTip(e, `<b>Selection</b><br>${fmt(b.val)} ms of thread time per frame`);
+  const frameNs = frames.slice(selA, selB + 1).reduce((s, f) => s + f.dur, 0) / nsel;
+  const path = []; for (let p = b.p; p >= 0; p = paths[p][0]) path.unshift(names[paths[p][1]]);
+  showTip(e, `<b>${esc(names[paths[b.p][1]])}</b><br>${fmt(b.val)} ms per frame <span class="m">(${(100 * b.val / frameNs).toFixed(1)}% of frame time)</span>` +
+    `<br>self ${fmt(selfv[b.p])} ms<br><span class="m">${esc(path.join(' › '))}</span>`);
+});
+flame.addEventListener('mouseleave', hideTip);
+flame.addEventListener('click', e => { const b = boxAt(e); if (!b) return; zoom = b.p < 0 ? -1 : b.p; drawFlame(); });
+$('search').addEventListener('input', drawFlame);
+$('idle').addEventListener('change', () => { buildTree(); drawFlame(); drawTop(); });
+
+// ---------------------------------------------------------------- top self table
+function drawTop() {
+  const frameNs = frames.slice(selA, selB + 1).reduce((s, f) => s + f.dur, 0) / nsel;
+  const agg = new Map();
+  for (let i = 0; i < paths.length; i++) {
+    if (selfv[i] <= 0 || depthOf[i] === 0) continue;
+    let n = names[paths[i][1]];
+    if (n === '[on CPU]' || n === '[off CPU]') n = names[paths[paths[i][0]][1]] + ' ' + n;
+    const key = n + '\u0000' + threadOf[i];
+    agg.set(key, (agg.get(key) || 0) + selfv[i]);
+  }
+  const rows = [...agg.entries()].sort((a, b) => b[1] - a[1]).slice(0, 25);
+  document.querySelector('#top tbody').innerHTML = rows.map(([k, v]) => {
+    const [n, t] = k.split('\u0000');
+    return `<tr><td>${esc(n)}</td><td>${esc(names[paths[+t][1]])}</td><td class="n">${fmt(v)}</td><td class="n">${(100 * v / frameNs).toFixed(1)}</td></tr>`;
+  }).join('');
+}
+
+addEventListener('resize', () => { drawChart(); drawFlame(); });
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { drawChart(); drawFlame(); });
+{ const w = worstFrame(); setSel(w, w); }
+</script>
+</body>
+</html>

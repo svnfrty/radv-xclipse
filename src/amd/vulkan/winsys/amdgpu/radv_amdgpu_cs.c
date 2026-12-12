@@ -16,6 +16,7 @@
 #include "tools/radv_debug.h"
 #include "util/detect_os.h"
 #include "util/os_time.h"
+#include "util/perf/cpu_trace.h"
 #include "util/u_memory.h"
 #include "ac_cmdbuf_cp.h"
 #include "ac_debug.h"
@@ -2181,13 +2182,16 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
    const uint64_t xperf_t0 = xperf ? os_time_get_nano() : 0;
 
    r = 0;
-   do {
-      /* Wait 1 ms and try again. */
-      if (r == -ENOMEM)
-         os_time_sleep(1000);
+   {
+      MESA_TRACE_SCOPE("ioctl CS_SUBMIT (%u chunks)", num_chunks);
+      do {
+         /* Wait 1 ms and try again. */
+         if (r == -ENOMEM)
+            os_time_sleep(1000);
 
-      r = ac_drm_cs_submit_raw2(ctx->ws->dev, ctx->ctx_handle, 0, num_chunks, chunks, &request->seq_no);
-   } while (r == -ENOMEM && os_time_get_nano() < abs_timeout_ns);
+         r = ac_drm_cs_submit_raw2(ctx->ws->dev, ctx->ctx_handle, 0, num_chunks, chunks, &request->seq_no);
+      } while (r == -ENOMEM && os_time_get_nano() < abs_timeout_ns);
+   }
 
    if (xperf)
       vk_xclipse_perf_submit(os_time_get_nano() - xperf_t0);

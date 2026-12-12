@@ -6,3 +6,7 @@
 /subprojects/packagecache/
 *.pyc
 __pycache__/
+# tools/: build outputs, CTS results and Perfetto traces (large, device-specific)
+/tools/*/out/
+/tools/cts/results/
+/tools/perf/traces/

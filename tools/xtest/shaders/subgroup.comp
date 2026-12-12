@@ -1,0 +1,21 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+// Per invocation: [shuffleXor 1, shuffleXor half, shuffle (n-1-id), subgroupAdd, ballot count, size]
+layout(local_size_x = 64) in;
+layout(std430, binding = 2) writeonly buffer O { uint outv[]; };
+void main() {
+   uint id = gl_SubgroupInvocationID, n = gl_SubgroupSize;
+   uint v = gl_GlobalInvocationID.x * 7u + 3u;
+   uint b = gl_GlobalInvocationID.x * 8u;
+   outv[b + 0] = subgroupShuffleXor(v, 1u);
+   outv[b + 1] = subgroupShuffleXor(v, n / 2u);
+   outv[b + 2] = subgroupShuffle(v, n - 1u - id);
+   outv[b + 3] = subgroupAdd(v);
+   outv[b + 4] = subgroupBallotBitCount(subgroupBallot((id & 3u) == 1u));
+   outv[b + 5] = n;
+   outv[b + 6] = id;
+   outv[b + 7] = gl_SubgroupID;
+}

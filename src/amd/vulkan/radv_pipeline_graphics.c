@@ -45,6 +45,7 @@
 #include "ac_nir.h"
 #include "ac_shader_util.h"
 #include "aco_interface.h"
+#include "util/perf/cpu_trace.h"
 
 static bool
 radv_is_static_vrs_enabled(const struct vk_graphics_pipeline_state *state)
@@ -2167,6 +2168,7 @@ radv_graphics_shaders_nir_to_asm(const struct radv_compiler_info *compiler_info,
                                  struct radv_shader_binary **binaries, struct radv_shader_debug_info *gs_copy_debug,
                                  struct radv_shader_binary **gs_copy_binary)
 {
+   MESA_TRACE_FUNC();
    for (int s = MESA_VULKAN_SHADER_STAGES - 1; s >= 0; s--) {
       if (!(active_nir_stages & (1 << s)))
          continue;
@@ -2475,6 +2477,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
                               struct radv_shader_debug_info *debug, struct radv_shader_binary **binaries,
                               struct radv_shader_debug_info *gs_copy_debug, struct radv_shader_binary **gs_copy_binary)
 {
+   MESA_TRACE_FUNC();
    const bool nir_cache = compiler_info->enable_nir_cache;
 
    for (unsigned s = 0; s < MESA_VULKAN_SHADER_STAGES; s++) {
@@ -3047,6 +3050,7 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
                                const struct radv_graphics_pipeline_state *gfx_state, struct radv_device *device,
                                struct vk_pipeline_cache *cache, bool fast_linking_enabled)
 {
+   MESA_TRACE_FUNC();
    const struct radv_compiler_info *compiler_info = &device->compiler_info;
    struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
    struct radv_shader_binary *gs_copy_binary = NULL;

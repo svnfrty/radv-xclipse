@@ -26,6 +26,7 @@
 #include "ac_shader_util.h"
 #include "aco_interface.h"
 #include "vk_shader_module.h"
+#include "util/perf/cpu_trace.h"
 
 bool
 radv_pipeline_skip_shaders_cache(const struct radv_device *device, const struct radv_pipeline *pipeline)
@@ -388,6 +389,7 @@ void
 radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struct radv_graphics_state_key *gfx_state,
                      struct radv_shader_stage *stage)
 {
+   MESA_TRACE_FUNC();
    enum amd_gfx_level gfx_level = compiler_info->ac->gfx_level;
    uint8_t (*vectorize_cb)(const nir_instr *, const void *) =
       compiler_info->ac->scalar_16bit_alu ? ac_nir_opt_vectorize_scalar16_cb : ac_nir_opt_vectorize_cb;

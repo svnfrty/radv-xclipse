@@ -1,0 +1,29 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+// Task shader that writes a storage buffer itself (CTS mesh_shader.ext.properties.task_*), with a
+// payload of P words and S words of shared memory.
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint P = 1;
+layout(constant_id = 1) const uint S = 1;
+layout(set = 0, binding = 0, std430) buffer R { uint marker; uint invocations; uint payload_ok; uint shared_ok; } r;
+struct TaskData { uint e[P]; };
+taskPayloadSharedEXT TaskData td;
+shared uint sh[S];
+void main() {
+   uint i0 = gl_LocalInvocationIndex;
+   if (i0 == 0u)
+      r.marker = 0xA5u;
+   atomicAdd(r.invocations, 1u);
+   for (uint i = i0; i < S; i += 128u)
+      sh[i] = i * 2u + 1000u;
+   barrier();
+   if (i0 == 0u) {
+      bool ok = true;
+      for (uint i = 0u; i < S; ++i)
+         ok = ok && sh[i] == i * 2u + 1000u;
+      r.shared_ok = ok ? 1u : 2u;
+   }
+   for (uint i = i0; i < P; i += 128u)
+      td.e[i] = i + 2000u;
+   EmitMeshTasksEXT(1u, 1u, 1u);
+}

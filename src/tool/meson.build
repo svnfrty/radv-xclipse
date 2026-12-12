@@ -2,7 +2,8 @@
 # Author: Antonio Caggiano <antonio.caggiano@collabora.com>
 # SPDX-License-Identifier: MIT
 
-if with_perfetto and dep_libdrm.found()
+# pps (the GPU counter producer daemon) is not shipped in this tree: it needs root on Android.
+if with_perfetto and dep_libdrm.found() and import('fs').exists('pps/meson.build')
   subdir('pps')
 endif
 

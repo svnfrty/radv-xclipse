@@ -38,6 +38,10 @@
 #endif
 #include "util/mesa-blake3.h"
 #include "util/u_atomic.h"
+
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include "util/u_process.h"
 
 #include "radv_logcat.h"
@@ -806,12 +810,34 @@ init_app_workarounds_entrypoints(struct radv_device *device, struct dispatch_tab
    add_entrypoints(b, &table, RADV_APP_DISPATCH_TABLE);
 }
 
+/* Perfetto slice per Vulkan call (layers/radv_ptrace_layer_gen.py). Needs a -Dperfetto=true build;
+ *   RADV_XCLIPSE_PTRACE / debug.radv_xclipse_ptrace = 1 (every call) or 2 (all but vkCmd*: cheaper
+ *   for apps that record ~10^5 commands/s), read at device creation.
+ * The slices are recorded only while a Perfetto session enables the "mesa.default" category
+ * (tools/perf/capture.sh). */
+static int
+radv_ptrace_layer_level(void)
+{
+#ifdef HAVE_PERFETTO
+   const char *e = getenv("RADV_XCLIPSE_PTRACE");
+   if (e && e[0])
+      return atoi(e);
+#ifdef __ANDROID__
+   char v[PROP_VALUE_MAX] = {0};
+   if (__system_property_get("debug.radv_xclipse_ptrace", v) > 0 && v[0])
+      return atoi(v);
+#endif
+#endif
+   return 0;
+}
+
 static void
 init_dispatch_tables(struct radv_device *device, struct radv_physical_device *pdev)
 {
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
    struct dispatch_table_builder b = {0};
    b.tables[RADV_DEVICE_DISPATCH_TABLE] = &device->vk.dispatch_table;
+   b.tables[RADV_PTRACE_DISPATCH_TABLE] = &device->layer_dispatch.ptrace;
    b.tables[RADV_ANNOTATE_DISPATCH_TABLE] = &device->layer_dispatch.annotate;
    b.tables[RADV_APP_DISPATCH_TABLE] = &device->layer_dispatch.app;
    b.tables[RADV_RGP_DISPATCH_TABLE] = &device->layer_dispatch.rgp;
@@ -819,6 +845,14 @@ init_dispatch_tables(struct radv_device *device, struct radv_physical_device *pd
    b.tables[RADV_RMV_DISPATCH_TABLE] = &device->layer_dispatch.rmv;
    b.tables[RADV_UTRACE_DISPATCH_TABLE] = &device->layer_dispatch.utrace;
    b.tables[RADV_CTX_ROLL_DISPATCH_TABLE] = &device->layer_dispatch.ctx_roll;
+
+   /* Outermost, so each slice covers the whole call including the other layers. */
+   const int ptrace_level = radv_ptrace_layer_level();
+   if (ptrace_level > 0) {
+      radv_ptrace_layer_set_level(ptrace_level);
+      add_entrypoints(&b, &ptrace_device_entrypoints, RADV_PTRACE_DISPATCH_TABLE);
+      RADV_LOGI("[PTRACE] Perfetto slice per Vulkan call installed (level %d)", ptrace_level);
+   }
 
    bool gather_ctx_rolls = instance->vk.trace_mode & RADV_TRACE_MODE_CTX_ROLLS;
    if (radv_device_fault_detection_enabled(device) || gather_ctx_rolls)

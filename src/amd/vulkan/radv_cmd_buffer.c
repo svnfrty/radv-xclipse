@@ -19756,6 +19756,30 @@ radv_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer, uint32_t instan
 }
 
 /* VK_AMD_buffer_marker */
+/* Xclipse: VK_AMD_buffer_marker writes are crash breadcrumbs in the games seen so far
+ * (Bloodborne-Android writes ~1,500 a frame, one after nearly every command). Measured on the 960
+ * (xtest bench_marker): ~0 GPU time, ~30-55 ns of CPU recording each. RADV_XCLIPSE_NO_MARKERS=1 or
+ * setprop debug.radv_xclipse_no_markers 1 drops them: only for apps that never read the values
+ * back (a hang then loses its breadcrumb trail). */
+static bool
+radv_xclipse_skip_markers(const struct radv_physical_device *pdev)
+{
+   static int v = -1;
+   if (pdev->info.xclipse_model == AC_XCLIPSE_NONE)
+      return false;
+   if (v < 0) {
+      const char *e = getenv("RADV_XCLIPSE_NO_MARKERS");
+      int r = e && e[0] && e[0] != '0';
+#if DETECT_OS_ANDROID
+      char p[PROP_VALUE_MAX] = {0};
+      if (!(e && e[0]) && __system_property_get("debug.radv_xclipse_no_markers", p) > 0 && p[0])
+         r = p[0] != '0';
+#endif
+      v = r;
+   }
+   return v;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 radv_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkBuffer dstBuffer,
                               VkDeviceSize dstOffset, uint32_t marker)
@@ -19764,6 +19788,9 @@ radv_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer, VkPipelineStageFlag
    VK_FROM_HANDLE(radv_buffer, buffer, dstBuffer);
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+   if (radv_xclipse_skip_markers(radv_device_physical(device)))
+      return;
 
    radv_cs_add_buffer(device->ws, cs->b, buffer->bo);
 
@@ -19785,6 +19812,9 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
    const uint64_t va = pInfo->dstRange.address;
+
+   if (radv_xclipse_skip_markers(pdev))
+      return;
 
    if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
       radeon_check_space(device->ws, cs->b, 5);

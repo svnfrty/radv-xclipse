@@ -27,6 +27,7 @@
 #include "ac_binary.h"
 #include "aco_interface.h"
 #include "sid.h"
+#include "util/perf/cpu_trace.h"
 
 uint32_t
 radv_get_compute_resource_limits(const struct radv_physical_device *pdev, const struct radv_shader_info *info)
@@ -93,6 +94,7 @@ struct radv_shader_binary *
 radv_compile_cs(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *cs_stage, bool is_internal,
                 struct radv_shader_debug_info *dbg)
 {
+   MESA_TRACE_FUNC();
 
    /* Compile SPIR-V shader to NIR. */
    cs_stage->nir = radv_shader_spirv_to_nir(compiler_info, cs_stage, NULL, is_internal);
@@ -175,6 +177,7 @@ radv_compute_pipeline_compile(const VkComputePipelineCreateInfo *pCreateInfo, st
                               struct vk_pipeline_cache *cache, const VkPipelineShaderStageCreateInfo *pStage,
                               const VkPipelineCreationFeedbackCreateInfo *creation_feedback)
 {
+   MESA_TRACE_FUNC();
    const struct radv_compiler_info *compiler_info = &device->compiler_info;
    const bool skip_shaders_cache = radv_pipeline_skip_shaders_cache(device, &pipeline->base);
    struct radv_shader_stage cs_stage = {0};

@@ -32,6 +32,7 @@
 #include "vk_log.h"
 #include "vk_util.h"
 #include "vk_xclipse_perf.h"
+#include "util/perf/cpu_trace.h"
 #include "util/u_xclipse_prof.h"
 
 #define RADV_ANDROID_MAX_PLANES 4
@@ -282,6 +283,8 @@ radv_QueueSignalReleaseImageANDROID(VkQueue queue_h, uint32_t waitSemaphoreCount
     * ICD through VK_ANDROID_native_buffer, so wsi_QueuePresentKHR is never reached. */
    vk_xclipse_perf_present();
    u_xclipse_prof_frame();
+   /* Frame marker for tools/perf (the per-frame flamegraph splits the trace here). */
+   MESA_TRACE_SCOPE("Frame: present");
 
    return vk_common_QueueSignalReleaseImageANDROID(queue_h, waitSemaphoreCount, pWaitSemaphores,
                                                    image_h, pNativeFenceFd);

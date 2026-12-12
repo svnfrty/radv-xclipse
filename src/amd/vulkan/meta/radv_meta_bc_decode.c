@@ -22,6 +22,7 @@
 #include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #endif
+#include "util/perf/cpu_trace.h"
 
 #ifdef __ANDROID__
 /* [BCREPEAT]: is the app re-uploading the same textures? Counts decodes by two keys:
@@ -706,6 +707,7 @@ bc_decode(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageL
           const VkImageSubresourceLayers *subresource, VkOffset3D offset, VkExtent3D extent, uint64_t src_va,
           uint32_t src_row_blocks, uint32_t src_slice_blocks, VkFormat format, struct radv_image *dst_image)
 {
+   MESA_TRACE_FUNC();
    RADV_CPU_T0();
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    VkPipeline pipeline;

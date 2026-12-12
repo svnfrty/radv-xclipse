@@ -3,6 +3,9 @@
 third-party notices (NOTICE.txt).
 
 usage: package.py <stripped vulkan.radeon.so> <output dir>
+
+PACKAGE_VARIANT=<word> (e.g. perfetto) tags the zip name and the driver name in meta.json, so a
+variant build sits next to the normal one in an app's driver list.
 """
 import json
 import os
@@ -63,10 +66,11 @@ def main():
     commit = git('rev-parse', '--short', 'HEAD')
     count = git('rev-list', '--count', 'HEAD') or '1'
     suffix = '-' + commit if commit else ''
+    variant = os.environ.get('PACKAGE_VARIANT', '').strip()
 
     meta = {
         'schemaVersion': 1,
-        'name': 'RADV Xclipse (Mesa %s%s)' % (mesa_version, suffix),
+        'name': 'RADV Xclipse (Mesa %s%s%s)' % (mesa_version, suffix, ', ' + variant if variant else ''),
         'description': 'RADV for Samsung Xclipse GPUs, based on Mesa %s.' % mesa_version,
         'author': 'JimVulkan',
         'packageVersion': count,
@@ -77,7 +81,8 @@ def main():
     }
 
     os.makedirs(out_dir, exist_ok=True)
-    zip_path = os.path.join(out_dir, 'radv-xclipse-%s%s.zip' % (mesa_version, suffix))
+    zip_path = os.path.join(out_dir, 'radv-xclipse-%s%s%s.zip' % (mesa_version, suffix,
+                                                                 '-' + variant if variant else ''))
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('meta.json', json.dumps(meta, indent=2) + '\n')
         z.write(lib, 'vulkan.radeon.so')

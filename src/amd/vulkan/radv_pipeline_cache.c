@@ -24,6 +24,7 @@
 #include "vk_pipeline.h"
 
 #include "aco_interface.h"
+#include "util/perf/cpu_trace.h"
 
 void
 radv_hash_graphics_spirv_to_nir(blake3_hash hash, const struct radv_shader_stage *stage,
@@ -391,6 +392,7 @@ bool
 radv_graphics_pipeline_cache_search(struct radv_device *device, struct vk_pipeline_cache *cache,
                                     struct radv_graphics_pipeline *pipeline, bool *found_in_application_cache)
 {
+   MESA_TRACE_FUNC();
    struct radv_pipeline_cache_object *pipeline_obj;
 
    pipeline_obj = radv_pipeline_cache_object_search(device, cache, &pipeline->base, found_in_application_cache);
@@ -416,6 +418,7 @@ bool
 radv_compute_pipeline_cache_search(struct radv_device *device, struct vk_pipeline_cache *cache,
                                    struct radv_compute_pipeline *pipeline, bool *found_in_application_cache)
 {
+   MESA_TRACE_FUNC();
    struct radv_pipeline_cache_object *pipeline_obj;
 
    pipeline_obj = radv_pipeline_cache_object_search(device, cache, &pipeline->base, found_in_application_cache);

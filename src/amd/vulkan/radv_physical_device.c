@@ -460,6 +460,8 @@ radv_xclipse_knob_is_diagnostic(const char *entry)
       "RADV_XCLIPSE_LOG",     "debug.radv_xclipse_log",
       "RADV_XCLIPSE_PERF",    "debug.radv_xclipse_perf",
       "RADV_XCLIPSE_PERF_MS", "debug.radv_xclipse_perf_ms",
+      "RADV_XCLIPSE_PTRACE",  "debug.radv_xclipse_ptrace",
+      "RADV_XCLIPSE_NO_MARKERS", "debug.radv_xclipse_no_markers",
    };
    const size_t len = strcspn(entry, "=");
    for (unsigned i = 0; i < ARRAY_SIZE(diag); i++) {

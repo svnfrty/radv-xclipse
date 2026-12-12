@@ -1,0 +1,15 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 3, max_primitives = 1) out;
+layout(constant_id = 0) const uint P = 1;
+layout(set = 0, binding = 0, std430) buffer R { uint marker; uint invocations; uint payload_ok; uint shared_ok; } r;
+struct TaskData { uint e[P]; };
+taskPayloadSharedEXT TaskData td;
+void main() {
+   bool ok = true;
+   for (uint i = 0u; i < P; ++i)
+      ok = ok && td.e[i] == i + 2000u;
+   r.payload_ok = ok ? 1u : 2u;
+   SetMeshOutputsEXT(0u, 0u);
+}

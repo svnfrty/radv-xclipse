@@ -1,0 +1,53 @@
+#version 450
+// 64-bit float ALU on values loaded from memory (no constant folding). Each op writes its result's
+// raw bits; xtest compares them with the CPU.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 1, std430) readonly buffer In { uint w[]; } i_;
+layout(set = 0, binding = 2, std430) writeonly buffer Out { uint o[]; } o_;
+const uint NF = 8u, ND = 8u;
+double ld(uint k) { return packDouble2x32(uvec2(i_.w[NF + 2u * k], i_.w[NF + 2u * k + 1u])); }
+uint n = 0u;
+void put(double d) { uvec2 u = unpackDouble2x32(d); o_.o[n] = u.x; o_.o[n + 1u] = u.y; n += 2u; }
+void put1(uint v) { o_.o[n] = v; n += 1u; }
+void main() {
+   // f32 -> f64 conversion and classification of the result.
+   for (uint k = 0u; k < NF; k++) {
+      double d = double(uintBitsToFloat(i_.w[k]));
+      put(d);
+      put1(isnan(d) ? 1u : 0u);
+      put1(isinf(d) ? 1u : 0u);
+   }
+   // Classification and arithmetic on f64 values loaded as bits.
+   for (uint k = 0u; k < ND; k++) {
+      double a = ld(k), b = ld((k + 3u) % ND);
+      put1(isnan(a) ? 1u : 0u);
+      put1(isinf(a) ? 1u : 0u);
+      put(a + b);
+      put(a * b);
+      put(fma(a, b, a));
+      put1(a < b ? 1u : 0u);
+      put1(a == b ? 1u : 0u);
+      put(abs(a));
+      put(-a);
+      put(floor(a));
+      put(double(float(a)));
+      put(a / b);
+      put(sqrt(abs(a)));
+      put1(uint(int(clamp(a, -1e9, 1e9))));
+      put(double(int(i_.w[k])));
+   }
+   // Vector ops on dvec4: == / any(lessThan) become b_all_fequal4 / b_any... and dot is fdot4 (a
+   // vector compare left native hung the 960 in CTS workgroup_memory_explicit_layout.zero).
+   dvec4 v = dvec4(ld(0u), ld(3u), ld(6u), ld(7u));   // 1.5, -2.25, -0, 12345.678
+   dvec4 z = dvec4(ld(6u));                           // -0 x4
+   put1(z == dvec4(0.0) ? 1u : 2u);
+   put1(v == dvec4(0.0) ? 1u : 2u);
+   put1(any(lessThan(v, z)) ? 1u : 2u);
+   put(dot(v, v));
+   // mix() is flrp; !(a < b) and (a < b || b < a) become fgeu / fneo (not in float64.glsl).
+   double p = ld(0u), q = ld(3u), t = ld(7u) * 0.0 + 0.25;
+   put(mix(p, q, t));
+   put1(!(p < q) ? 1u : 2u);
+   put1((p < q || q < p) ? 1u : 2u);
+   put1(!(p != p) ? 1u : 2u);
+}

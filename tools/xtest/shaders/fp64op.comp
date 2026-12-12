@@ -1,0 +1,45 @@
+#version 450
+// One 64-bit operation per dispatch (push constant op): writes 0x600D before and the result after,
+// to find instructions the GPU cannot run.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 1, std430) readonly buffer In { uint w[]; } i_;
+layout(set = 0, binding = 2, std430) writeonly buffer Out { uint o[]; } o_;
+layout(constant_id = 0) const uint OP = 0u;
+void main() {
+   o_.o[0] = 0x600Du;
+   float f = uintBitsToFloat(i_.w[0]);
+   double a = packDouble2x32(uvec2(i_.w[2], i_.w[3]));
+   double b = packDouble2x32(uvec2(i_.w[4], i_.w[5]));
+   double r = 0.0;
+   uint u = 0u;
+   switch (OP) {
+   case 0u: r = a; break;                       // moves only
+   case 1u: r = double(f); break;               // v_cvt_f64_f32
+   case 2u: r = a + b; break;                   // v_add_f64
+   case 3u: r = a * b; break;                   // v_mul_f64
+   case 4u: r = fma(a, b, a); break;            // v_fma_f64
+   case 5u: u = isnan(a) ? 1u : 2u; break;      // v_cmp_class_f64 / v_cmp_u_f64
+   case 6u: u = a < b ? 1u : 2u; break;         // v_cmp_lt_f64
+   case 7u: r = floor(a); break;                // v_floor_f64 (or lowered)
+   case 8u: r = double(float(a)); break;        // v_cvt_f32_f64
+   case 9u: r = double(int(i_.w[1])); break;    // v_cvt_f64_i32
+   case 10u: u = uint(int(a)); break;           // v_cvt_i32_f64
+   case 11u: r = a / b; break;                  // lowered: v_rcp_f64 + fma
+   case 12u: r = sqrt(a); break;                // lowered: v_rsq_f64
+   case 13u: r = fract(a); break;               // v_fract_f64
+   case 14u: r = ldexp(a, 3); break;            // v_ldexp_f64
+   case 15u: r = min(a, b); break;              // v_min_f64
+   case 16u: r = trunc(a); break;               // v_trunc_f64
+   case 17u: r = round(a); break;               // v_rndne_f64
+   case 18u: u = floatBitsToUint(float(b)); break; // f64 -> f32 bits (b = -2.25)
+   case 19u: r = double(float(b)); break;       // f64 -> f32 -> f64
+   case 20u: { float t = float(b); u = floatBitsToUint(t); r = double(t); break; }
+   case 21u: r = double(uintBitsToFloat(floatBitsToUint(float(b)) | i_.w[6])); break; // w[6] = 0
+   case 22u: r = double(float(a)); break;       // a = 12.75
+   }
+   uvec2 v = unpackDouble2x32(r);
+   o_.o[1] = v.x;
+   o_.o[2] = v.y;
+   o_.o[3] = u;
+   o_.o[4] = 0xD0E5u;
+}

@@ -38,6 +38,7 @@ struct radv_cmd_stream;
 
 enum radv_dispatch_table {
    RADV_DEVICE_DISPATCH_TABLE,
+   RADV_PTRACE_DISPATCH_TABLE,
    RADV_ANNOTATE_DISPATCH_TABLE,
    RADV_APP_DISPATCH_TABLE,
    RADV_RGP_DISPATCH_TABLE,
@@ -48,7 +49,11 @@ enum radv_dispatch_table {
    RADV_DISPATCH_TABLE_COUNT,
 };
 
+/* layers/radv_ptrace_layer.c (generated): 1 = slice per Vulkan call, 2 = without vkCmd*. */
+void radv_ptrace_layer_set_level(int level);
+
 struct radv_layer_dispatch_tables {
+   struct vk_device_dispatch_table ptrace;
    struct vk_device_dispatch_table annotate;
    struct vk_device_dispatch_table app;
    struct vk_device_dispatch_table rgp;

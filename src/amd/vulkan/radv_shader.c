@@ -62,6 +62,7 @@
 #if AMD_LLVM_AVAILABLE
 #include "ac_llvm_util.h"
 #endif
+#include "util/perf/cpu_trace.h"
 
 static void
 get_nir_options_for_stage(struct radv_compiler_info *compiler_info, mesa_shader_stage stage)
@@ -903,6 +904,7 @@ nir_shader *
 radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
                          const struct radv_spirv_to_nir_options *options, bool is_internal)
 {
+   MESA_TRACE_FUNC();
    struct vk_sampler_state_array embedded_samplers;
    nir_shader *nir;
    bool progress;
@@ -3694,6 +3696,7 @@ radv_shader_create_uncached(struct radv_device *device, const struct radv_shader
                             struct radv_serialized_shader_arena_block *replay_block, struct radv_shader_debug_info *dbg,
                             struct radv_shader **out_shader)
 {
+   MESA_TRACE_FUNC();
    VkResult result = VK_SUCCESS;
    struct radv_shader *shader = calloc(1, sizeof(struct radv_shader));
    if (!shader) {
@@ -4220,6 +4223,7 @@ radv_shader_nir_to_asm(const struct radv_compiler_info *compiler_info, struct ra
                        struct nir_shader *const *shaders, int shader_count,
                        const struct radv_graphics_state_key *gfx_state)
 {
+   MESA_TRACE_FUNC();
    mesa_shader_stage stage = shaders[shader_count - 1]->info.stage;
    struct radv_shader_info *info = &pl_stage->info;
    const struct radv_shader_args *args = &pl_stage->args;

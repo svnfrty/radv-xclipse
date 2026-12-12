@@ -4,6 +4,8 @@
 # usage: ./build.sh [path-to-android-ndk]
 #   The NDK can also come from ANDROID_NDK_HOME or ANDROID_NDK_ROOT.
 #   BUILD_DIR overrides the build directory (default: build-android).
+#   PERFETTO=1 builds the profiling variant (Perfetto SDK in the driver, build-android-perfetto,
+#   zip tagged "perfetto"); see tools/README.md.
 # Requires: meson, ninja, python3 (mako, packaging), glslangValidator, and the NDK's llvm-strip.
 set -eu
 
@@ -42,7 +44,15 @@ for tool in meson ninja "$PYTHON" glslangValidator; do
    fi
 done
 
-BUILD="${BUILD_DIR:-build-android}"
+PERFETTO="${PERFETTO:-0}"
+if [ "$PERFETTO" = 1 ]; then
+   BUILD="${BUILD_DIR:-build-android-perfetto}"
+   PERFETTO_OPT=true
+   export PACKAGE_VARIANT=perfetto
+else
+   BUILD="${BUILD_DIR:-build-android}"
+   PERFETTO_OPT=false
+fi
 mkdir -p "$BUILD"
 
 cat > "$BUILD/cross.ini" <<EOF
@@ -78,7 +88,7 @@ if [ ! -f "$BUILD/build.ninja" ]; then
       -Dplatforms=android -Dplatform-sdk-version=34 -Dandroid-stub=true -Dandroid-strict=false \
       -Dandroid-libbacktrace=disabled \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dvulkan-layers= -Dtools= \
-      -Dllvm=disabled -Dzstd=disabled -Dlmsensors=disabled -Dperfetto=false \
+      -Dllvm=disabled -Dzstd=disabled -Dlmsensors=disabled -Dperfetto=$PERFETTO_OPT \
       -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
       -Dallow-fallback-for=libdrm,perfetto --force-fallback-for=expat,libdrm,zlib \
       -Dlibdrm:default_library=static -Dexpat:default_library=static -Dzlib:default_library=static \
@@ -89,4 +99,6 @@ ninja -C "$BUILD" src/amd/vulkan/libvulkan_radeon.so
 
 mkdir -p dist
 "$BIN/llvm-strip$EXE" -o "$BUILD/vulkan.radeon.so" "$BUILD/src/amd/vulkan/libvulkan_radeon.so"
+touch "$BUILD/.push-marker"
 "$PYTHON" android/package.py "$BUILD/vulkan.radeon.so" dist
+sh android/push-to-phone.sh "$BUILD/.push-marker"

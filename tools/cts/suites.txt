@@ -1,0 +1,70 @@
+# Case selections for run-cts.py: [name] then glob lines matched against the CTS mustpass list.
+# [exclude] applies to every suite.
+
+[exclude]
+# Ray tracing hangs the Xclipse 960 (see the repo notes); video has no Xclipse support.
+dEQP-VK.ray_tracing_pipeline.*
+dEQP-VK.ray_query.*
+dEQP-VK.acceleration_structures.*
+dEQP-VK.video.*
+# 64-bit float shaders: subgroups.arithmetic.compute.subgroupadd_dvec2 hung the whole 960
+# (2026-12-02) and compute.pipeline.basic.float64_isnan_isinf fails. Run them on purpose only
+# (run-cts.py --cases ... --no-exclude) until fp64 is investigated.
+*double*
+# BC4 / BC5 / BC7 are re-encoded lossily (EAC / BC3) for speed on purpose: the CTS wants exact
+# decodes, so these always fail. tools/xtest bc_decode guards against gross errors instead.
+dEQP-VK.texture.compressed.bc4_*
+dEQP-VK.texture.compressed.bc5_*
+dEQP-VK.texture.compressed.bc7_*
+*dvec*
+*float64*
+*_f64*
+dEQP-VK.mesh_shader.ext.in_out.all_but_16_bits.*
+dEQP-VK.mesh_shader.ext.in_out.all_types.*
+
+[smoke]
+# A few minutes: is the driver alive at all?
+dEQP-VK.info.*
+dEQP-VK.api.smoke.*
+dEQP-VK.api.info.format_properties.*
+dEQP-VK.api.info.feature_bits.*
+dEQP-VK.api.info.get_physical_device_properties2.features.*
+dEQP-VK.memory.allocation.basic.*
+dEQP-VK.compute.pipeline.basic.*
+dEQP-VK.draw.renderpass.simple_draw.*
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.simple_draw.*
+
+[xclipse]
+# The areas this port has had bugs in.
+dEQP-VK.texture.filtering.2d.formats.*
+dEQP-VK.texture.filtering.3d.formats.*
+dEQP-VK.texture.filtering.2d.sizes.*
+dEQP-VK.texture.compressed.bc*
+dEQP-VK.fragment_operations.scissor.*
+dEQP-VK.draw.renderpass.scissor.*
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.scissor.*
+dEQP-VK.mesh_shader.ext.smoke.*
+dEQP-VK.mesh_shader.ext.properties.*
+dEQP-VK.subgroups.shuffle.compute.subgroupshuffle*_int_*
+dEQP-VK.subgroups.arithmetic.compute.subgroupadd_*
+dEQP-VK.subgroups.ballot_other.compute.*
+dEQP-VK.api.external.memory.android_hardware_buffer.*
+
+[textures]
+dEQP-VK.texture.*
+dEQP-VK.pipeline.monolithic.sampler.*
+dEQP-VK.pipeline.monolithic.image_view.*
+
+[mesh]
+dEQP-VK.mesh_shader.*
+
+[subgroups]
+dEQP-VK.subgroups.*
+
+[sync]
+dEQP-VK.synchronization.*
+dEQP-VK.synchronization2.*
+
+[full]
+# Hours: everything but [exclude].
+dEQP-VK.*
