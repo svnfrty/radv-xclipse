@@ -100,8 +100,10 @@ formats: compare against it with `-- -nobc`, which makes every driver use RGBA8 
 
 The drivers alternate in every round (A B C A B C …) and the script waits before each run
 until the SKIN sensor is at or below 37 °C (`-t`), under the first throttling step at 38 °C:
-the GPU clock still changes between runs, so compare GPU times at similar clocks (the `gpu_mhz`
-row) and prefer more rounds over longer runs. gamebench runs pinned to the core with the highest
+the GPU clock still changes between runs (450 to 980 MHz), often by more than the difference
+being measured, so `compare.py` adds a `*_mcyc` row for every GPU time: that run's time times its
+mean clock, in millions of GPU cycles. Compare drivers on those rows; they stay within a few
+percent where the times move by 30%. gamebench runs pinned to the core with the highest
 `cpu_capacity` (`-c auto`: cpu9, the 3.8 GHz prime core of the S26), where a game's render thread
 runs. Unpinned, RADV's CPU times jumped between about 3.2 and 5 ms from frame to frame, enough to
 swing a median by 30%. `-c none` turns pinning off, `-c 6-8` picks other cores (converted to
@@ -109,6 +111,22 @@ the hex mask Android's toybox `taskset` wants). Logs and `all.csv` go to
 `tools/gamebench/results/<date>[-label]/`; `compare.py all.csv` prints the medians per driver and
 the change against the first one. gamebench arguments: `-r WxH` (default 1920x1080), `-f`
 frames (60), `-w` warm-up frames (15), `-s` scale for draw and object counts, scenario names.
+
+A driver argument `driver@VAR=value,VAR2=value` runs that driver with those environment
+variables, as a driver of its own in the same rounds: a driver switch
+(`zip@RADV_XCLIPSE_FILTER3D=0`, `zip@RADV_DEBUG=nodcc`) A/B tested in one run. gamebench reads
+experiment toggles from the environment too, so they reach the vendor driver alike
+(`vendor@GB_RTT_NOREAD=1`). Each removes one part of a scenario's work (its results are wrong,
+its timings are not): the time it saves on each driver shows which part a gap comes from.
+
+| toggle | removes |
+|---|---|
+| `GB_RTT_NOCOPY` | rtt: the buffer copy and its barrier before each pass |
+| `GB_RTT_KEEP` | rtt: the `UNDEFINED` transition (the targets keep their contents) |
+| `GB_RTT_LOAD` | rtt: the clear (load instead) |
+| `GB_RTT_NOREAD` | rtt: the attachment-to-texture barrier at the end of each pass |
+| `GB_RTT_NODRAW` | rtt: the 8 draws of each pass (pass overhead alone) |
+| `GB_BLOOM_NOBARRIER` | deferred: the barriers between the bloom dispatches |
 
 `HOST=1 tools/gamebench/build.sh` builds a PC binary; `./out/gamebench-host -L` runs it on the
 desktop driver through the system loader.

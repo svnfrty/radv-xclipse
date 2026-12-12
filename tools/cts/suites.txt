@@ -19,6 +19,7 @@ dEQP-VK.texture.compressed.bc7_*
 *dvec*
 *float64*
 *_f64*
+*.f64.*
 dEQP-VK.mesh_shader.ext.in_out.all_but_16_bits.*
 dEQP-VK.mesh_shader.ext.in_out.all_types.*
 

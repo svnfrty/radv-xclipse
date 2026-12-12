@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Compare gamebench drivers: the median over rounds of each scenario/metric, per driver, and the
-change against the first driver. Lower is better for every metric except gpu_mhz (shown for
-context: compare GPU times only at similar clocks).
+change against the first driver. Lower is better for every metric except gpu_mhz.
+
+The GPU clock changes from run to run (DVFS, 450 to 980 MHz on the S26), often by more than the
+difference being measured. Each GPU time therefore also gets a *_mcyc row: that run's time
+multiplied by its mean GPU clock, in millions of GPU cycles. Compare drivers on those rows; they
+stay within a few percent from run to run where the times move by 30%.
 
 usage: compare.py results/<run>/all.csv [more.csv ...]
 """
@@ -18,6 +22,7 @@ def main():
     vals = defaultdict(list)          # (scenario, metric, driver) -> per-round medians
     drivers = OrderedDict()
     keys = OrderedDict()
+    runs = defaultdict(dict)          # (file, round, driver, scenario) -> {metric: median}
     for path in sys.argv[1:]:
         with open(path, newline="") as f:
             for row in csv.DictReader(f):
@@ -25,6 +30,20 @@ def main():
                 keys[k] = None
                 drivers[row["driver"]] = None
                 vals[(k[0], k[1], row["driver"])].append(float(row["median"]))
+                runs[(path, row["round"], row["driver"], row["scenario"])][row["metric"]] = float(row["median"])
+    # GPU cycles per run: GPU time x that run's mean clock.
+    for (_, _, drv, scen), m in runs.items():
+        mhz = m.get("gpu_mhz")
+        if not mhz:
+            continue
+        for metric, v in m.items():
+            if metric.startswith("gpu_") and metric.endswith("_ms"):
+                cyc = metric[:-3] + "_mcyc"
+                keys[(scen, cyc)] = None
+                vals[(scen, cyc, drv)].append(v * mhz / 1000.0)
+    # Keep each scenario's rows together (the cycle rows after its other rows).
+    order = list(OrderedDict.fromkeys(s for s, _ in keys))
+    keys = OrderedDict((k, None) for k in sorted(keys, key=lambda k: order.index(k[0])))
     drivers = list(drivers)
     base = drivers[0]
     width = max(12, *(len(d) for d in drivers))
@@ -50,7 +69,8 @@ def main():
         print(f"{scen if scen != last else '':<10} {metric:<22}{cells}{deltas}")
         last = scen
     n = max(len(v) for v in vals.values()) if vals else 0
-    print(f"\n{n} round(s) per driver; medians of per-run medians. Lower is better (not gpu_mhz).")
+    print(f"\n{n} round(s) per driver; medians of per-run medians. Lower is better (not gpu_mhz). "
+          "*_mcyc = GPU time x clock (M cycles): compare on these.")
     return 0
 
 

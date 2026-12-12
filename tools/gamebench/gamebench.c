@@ -828,6 +828,24 @@ set_viewport(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 
 /* Begin dynamic rendering, clearing every attachment. resolve: single-sample targets for the
  * colour attachments (MSAA). */
+/* Experiment toggles, read from the environment so they reach every driver alike (run.sh
+ * driver@GB_X=1): each removes one part of a scenario's work, and the time saved, compared between
+ * drivers, shows which part a gap comes from. Results are wrong with them; timings are not.
+ *   GB_RTT_NOCOPY       rtt: no buffer copy + barrier before each pass
+ *   GB_RTT_KEEP         rtt: render targets keep their contents (no UNDEFINED transition)
+ *   GB_RTT_LOAD         rtt: load instead of clear at the start of each pass
+ *   GB_RTT_NOREAD       rtt: no attachment-to-texture barrier at the end of each pass
+ *   GB_RTT_NODRAW       rtt: the passes without their 8 draws (pass overhead alone)
+ *   GB_BLOOM_NOBARRIER  deferred: no barrier between the bloom dispatches (the last one stays) */
+static bool
+gb_flag(const char *name)
+{
+   const char *v = getenv(name);
+   return v && v[0] && v[0] != '0';
+}
+
+static VkAttachmentLoadOp color_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
 static void
 begin_rendering(VkCommandBuffer cb, const struct img *const *color, uint32_t ncolor, const struct img *depth,
                 const struct img *const *resolve, uint32_t w, uint32_t h)
@@ -840,7 +858,7 @@ begin_rendering(VkCommandBuffer cb, const struct img *const *color, uint32_t nco
                                           .resolveMode = resolve ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
                                           .resolveImageView = resolve ? resolve[i]->v : VK_NULL_HANDLE,
                                           .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                          .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                          .loadOp = color_load_op,
                                           .storeOp = resolve ? VK_ATTACHMENT_STORE_OP_DONT_CARE
                                                              : VK_ATTACHMENT_STORE_OP_STORE};
    if (depth)
@@ -1306,6 +1324,7 @@ record_msaa(struct frame_ctx *f)
 
 static struct {
    struct img g[4], depth, hdr, bloom, lut, out;
+   bool nobarrier;
    VkImageView bloom_mip[BLOOM_MIPS];
    VkPipeline gpipe[4], light, lum_pipe, down, up, tonemap;
    VkDescriptorSetLayout light_dsl, comp_dsl, post_dsl;
@@ -1326,6 +1345,7 @@ struct lights_ubo {
 static bool
 setup_deferred(void)
 {
+   F.nobarrier = gb_flag("GB_BLOOM_NOBARRIER");
    F.ndraws = scaled(500);
    if (!scene_common(F.ndraws))
       return false;
@@ -1547,8 +1567,9 @@ record_deferred(struct frame_ctx *f)
       vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, F.comp_layout, 0, 1, &F.down_set[l], 0, NULL);
       vkCmdPushConstants(cb, F.comp_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
       dispatch_2d(cb, mw, mh, 8);
-      barrier_mem(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      if (!F.nobarrier)
+         barrier_mem(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
    }
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, F.up);
    for (int l = BLOOM_MIPS - 2; l >= 0; l--) {
@@ -1557,9 +1578,10 @@ record_deferred(struct frame_ctx *f)
       vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, F.comp_layout, 0, 1, &F.up_set[l], 0, NULL);
       vkCmdPushConstants(cb, F.comp_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
       dispatch_2d(cb, mw, mh, 8);
-      barrier_mem(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      if (!F.nobarrier || l == 0)
+         barrier_mem(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
    }
    pass_end(f);
 
@@ -1585,6 +1607,8 @@ record_deferred(struct frame_ctx *f)
 
 static struct {
    struct img ring[RTT_RING];
+   bool ring_used[RTT_RING];
+   bool nocopy, keep, load, noread, nodraw;
    VkDescriptorSet sets[RTT_RING];
    VkPipeline pipe;
    struct buf staging, dynvb;
@@ -1594,6 +1618,12 @@ static struct {
 static bool
 setup_rtt(void)
 {
+   R.nocopy = gb_flag("GB_RTT_NOCOPY");
+   R.keep = gb_flag("GB_RTT_KEEP");
+   R.load = gb_flag("GB_RTT_LOAD");
+   R.noread = gb_flag("GB_RTT_NOREAD");
+   R.nodraw = gb_flag("GB_RTT_NODRAW");
+   memset(R.ring_used, 0, sizeof(R.ring_used));
    R.steps = scaled(128);
    if (!scene_common(R.steps * 8))
       return false;
@@ -1648,7 +1678,8 @@ record_rtt(struct frame_ctx *f)
       const uint32_t k = s % RTT_RING;
       const VkDeviceSize voff = vsize * (s + f->slot * R.steps);
       VkBufferCopy c = {0, voff, vsize};
-      vkCmdCopyBuffer(cb, R.staging.b, R.dynvb.b, 1, &c);
+      if (!R.nocopy)
+         vkCmdCopyBuffer(cb, R.staging.b, R.dynvb.b, 1, &c);
       VkBufferMemoryBarrier bb = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                                   .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
@@ -1657,18 +1688,24 @@ record_rtt(struct frame_ctx *f)
                                   .buffer = R.dynvb.b,
                                   .offset = voff,
                                   .size = vsize};
-      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 1, &bb, 0,
-                           NULL);
-      barrier_img(cb, &R.ring[k], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+      if (!R.nocopy)
+         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 1, &bb,
+                              0, NULL);
+      const bool keep = R.keep && R.ring_used[k];
+      barrier_img(cb, &R.ring[k], keep ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | (R.load ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT : 0));
+      R.ring_used[k] = true;
       const struct img *c1[1] = {&R.ring[k]};
+      color_load_op = R.load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
       begin_rendering(cb, c1, 1, NULL, NULL, RTT_SIZE, RTT_SIZE);
+      color_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
       vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, R.pipe);
       vkCmdBindVertexBuffers(cb, 0, 1, &R.dynvb.b, &voff);
       vkCmdBindIndexBuffer(cb, S.small.ib.b, 0, VK_INDEX_TYPE_UINT32);
       set_viewport(cb, 0, 0, RTT_SIZE, RTT_SIZE);
-      for (uint32_t d = 0; d < 8; d++) {
+      for (uint32_t d = 0; d < (R.nodraw ? 0u : 8u); d++) {
          /* Only frame slot 0's buffer is bound in these sets: write slot s*8+d there. With two
           * frames in flight that is a race on the data, never on correctness of the timing. */
          const uint32_t slot = (s * 8 + d) % S.ubo_slots;
@@ -1680,7 +1717,8 @@ record_rtt(struct frame_ctx *f)
          vkCmdDrawIndexed(cb, S.small.nidx, 1, 0, 0, 0);
       }
       vkCmdEndRendering(cb);
-      rt_color_to_read(cb, &R.ring[k], VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+      if (!R.noread)
+         rt_color_to_read(cb, &R.ring[k], VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
    }
    pass_end(f);
 }

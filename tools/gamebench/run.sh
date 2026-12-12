@@ -6,6 +6,10 @@
 #   driver: a radv-xclipse zip or .so, or "vendor" for the phone's own driver (through the system
 #           loader). Default: the newest plain dist/ zip. Pass -nobc to compare against vendor
 #           (it has no BC formats, so RADV would otherwise sample BC7/BC1 and vendor RGBA8).
+#           driver@VAR=value,VAR2=value runs that driver with those environment variables (driver
+#           switches such as RADV_XCLIPSE_FILTER3D=0 or RADV_DEBUG=nodcc), as a driver of its own:
+#           A/B a switch in the same interleaved rounds. The label is the driver's plus "@" and the
+#           settings.
 #   -n      rounds (default 3), -t wait before each run until the SKIN sensor is at most this
 #           (default 37 C, below the first throttling step at 38; 0 = don't wait).
 #   -c      CPUs to pin gamebench to (taskset -c): "auto" (default) = the core with the highest
@@ -64,7 +68,10 @@ adb shell "chmod 755 $DEV/gamebench"
 
 # Labels and on-phone paths.
 LABELS=
-for d in $DRIVERS; do
+for spec in $DRIVERS; do
+   d=${spec%%@*}
+   envs=
+   [ "$d" != "$spec" ] && envs=${spec#*@}
    case "$d" in
       vendor)
          # Through the system loader: the vendor driver's libraries are only in the sphal namespace.
@@ -81,8 +88,12 @@ for d in $DRIVERS; do
          adb push "$d" "$DEV/$label.so" >/dev/null
          path="-d $DEV/$label.so" ;;
    esac
+   if [ -n "$envs" ]; then
+      label="$label@$envs"
+      path="$(echo "$envs" | tr ',' ' ') $path"
+   fi
    LABELS="$LABELS $label"
-   echo "$label=$path" >> "$TMP/paths"
+   printf '%s\t%s\n' "$label" "$path" >> "$TMP/paths"
 done
 
 # The live reading, from "Current temperatures from HAL": the "Cached temperatures" section
@@ -110,12 +121,14 @@ echo "round,driver,scenario,metric,median,p10,p90" > "$RES/all.csv"
 r=1
 while [ $r -le "$ROUNDS" ]; do
    for label in $LABELS; do
-      path=$(grep "^$label=" "$TMP/paths" | cut -d= -f2-)
+      path=$(awk -F'\t' -v l="$label" '$1 == l {print $2; exit}' "$TMP/paths")
       wait_cool
       echo "round $r: $label (SKIN $(skin) C)"
       log="$RES/$r-$label.txt"
       set +e
-      adb shell "cd $DEV && $PIN ./gamebench $path $*" > "$log" 2>&1
+      # "VAR=v ... -d lib.so": the settings go before the command, as its environment.
+      envpart=${path%%-[dL]*}
+      adb shell "cd $DEV && $envpart $PIN ./gamebench ${path#"$envpart"} $*" > "$log" 2>&1
       st=$?
       set -e
       grep -v '^CSV' "$log" | grep -E 'FAIL|SKIP|SETUP' || true
