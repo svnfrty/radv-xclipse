@@ -133,7 +133,7 @@ while [ $r -le "$ROUNDS" ]; do
       set -e
       grep -v '^CSV' "$log" | grep -E 'FAIL|SKIP|SETUP' || true
       [ $st -ne 0 ] && echo "  exit status $st (see $log)"
-      grep '^CSV,' "$log" | grep -v '^CSV,device,' | sed "s/^CSV,/$r,$label,/" >> "$RES/all.csv"
+      grep '^CSV,' "$log" | grep -v '^CSV,device,' | sed "s/^CSV,/$r,\"$label\",/" >> "$RES/all.csv"
    done
    r=$((r + 1))
 done

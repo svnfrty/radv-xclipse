@@ -426,7 +426,7 @@ struct gfx {
 };
 
 static bool
-gfx_create(struct gfx *g, VkFormat fmt, bool mesh)
+gfx_create_fs(struct gfx *g, VkFormat fmt, bool mesh, const uint32_t *fs_code, size_t fs_size)
 {
    memset(g, 0, sizeof(*g));
    VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
@@ -434,7 +434,7 @@ gfx_create(struct gfx *g, VkFormat fmt, bool mesh)
                                      .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
    CHECK(vkCreatePipelineLayout(C.dev, &pli, NULL, &g->pl));
    VkShaderModule vs = mesh ? SHADER(spv_quad_mesh) : SHADER(spv_fullscreen_vert);
-   VkShaderModule fs = SHADER(spv_color_frag);
+   VkShaderModule fs = shader(fs_code, fs_size);
    VkPipelineShaderStageCreateInfo st[2] = {
       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
        .stage = mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT, .module = vs,
@@ -478,6 +478,12 @@ gfx_create(struct gfx *g, VkFormat fmt, bool mesh)
    vkDestroyShaderModule(C.dev, fs, NULL);
    CHECK(r);
    return true;
+}
+
+static bool
+gfx_create(struct gfx *g, VkFormat fmt, bool mesh)
+{
+   return gfx_create_fs(g, fmt, mesh, spv_color_frag, sizeof(spv_color_frag));
 }
 
 static void
@@ -1001,6 +1007,144 @@ bc_case_run(const struct bc_case *bc)
       vkDestroySampler(C.dev, smp, NULL);
    img_destroy(&im);
    return ok;
+}
+
+/* dcc_readback: render content that DCC compresses differently (constant, gradient, noise, 4x4
+ * checker; pattern.frag) over a clear to a non-0/1 colour, then a second pass that loads it and
+ * overwrites a strip, and read every texel back through the texture unit. Guards DCC layout
+ * changes (RADV_XCLIPSE_DCC_LAYOUT): the CB and the texture unit must agree on the encoding. */
+static uint32_t
+dcc_hash(uint32_t x)
+{
+   x ^= x >> 16, x *= 0x7feb352du, x ^= x >> 15, x *= 0x846ca68bu, x ^= x >> 16;
+   return x;
+}
+
+static void
+dcc_expect(uint32_t x, uint32_t y, uint32_t w, uint32_t shift, uint8_t c[4])
+{
+   const uint32_t qx = x + shift, region = (qx * 4 / w) & 3;
+   if (region == 0) {
+      c[0] = 64, c[1] = 128, c[2] = 192, c[3] = 255;
+   } else if (region == 1) {
+      c[0] = qx & 255, c[1] = y & 255, c[2] = 128, c[3] = 255;
+   } else if (region == 2) {
+      const uint32_t h = dcc_hash(y * 4096 + qx);
+      c[0] = h & 255, c[1] = (h >> 8) & 255, c[2] = (h >> 16) & 255, c[3] = h >> 24;
+   } else if (((qx >> 2) ^ (y >> 2)) & 1) {
+      c[0] = 255, c[1] = 0, c[2] = 0, c[3] = 255;
+   } else {
+      c[0] = 0, c[1] = 0, c[2] = 255, c[3] = 255;
+   }
+}
+
+static bool
+dcc_case(VkFormat fmt, const char *name)
+{
+   const uint32_t W = 1024, H = 512, SHIFT = 300;
+   const uint32_t x1 = W * 7 / 8;          /* pass 1 draws x < x1; the rest keeps the clear */
+   const uint32_t sx0 = W / 8, sx1 = W / 2; /* pass 2 redraws this strip, shifted */
+   static const uint8_t clear8[4] = {26, 51, 77, 102};
+   struct img im;
+   struct gfx g;
+   struct kernel k = {0};
+   struct buf out = {0};
+   VkSampler smp = VK_NULL_HANDLE;
+   VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+   bool ok = img_create(&im, VK_IMAGE_TYPE_2D, fmt, W, H, 1,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) &&
+             gfx_create_fs(&g, fmt, false, spv_pattern_frag, sizeof(spv_pattern_frag)) &&
+             buf_create(&out, (VkDeviceSize)W * H * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
+             kernel_create(&k, spv_fetch2d_comp, sizeof(spv_fetch2d_comp));
+   if (ok && vkCreateSampler(C.dev, &si, NULL, &smp) != VK_SUCCESS)
+      ok = failf("vkCreateSampler");
+   if (ok) {
+      VkCommandBuffer cb = cmd_begin();
+      barrier_img(cb, im.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      for (int pass = 0; pass < 2; pass++) {
+         VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = im.v,
+                                         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                         .loadOp = pass ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                         .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+         for (int c = 0; c < 4; c++)
+            ca.clearValue.color.float32[c] = clear8[c] / 255.0f;
+         VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {W, H}},
+                               .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
+         vkCmdBeginRendering(cb, &ri);
+         VkViewport vp = {0, 0, (float)W, (float)H, 0, 1};
+         vkCmdSetViewport(cb, 0, 1, &vp);
+         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.p);
+         VkRect2D sc = pass ? (VkRect2D){{(int32_t)sx0, 0}, {sx1 - sx0, H}} : (VkRect2D){{0, 0}, {x1, H}};
+         vkCmdSetScissor(cb, 0, 1, &sc);
+         const float pc[4] = {(float)W, pass ? (float)SHIFT : 0.0f, 0, 0};
+         vkCmdPushConstants(cb, g.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
+         vkCmdDraw(cb, 3, 1, 0, 0);
+         vkCmdEndRendering(cb);
+         if (!pass)
+            barrier_img(cb, im.i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      }
+      barrier_img(cb, im.i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      ok = cmd_submit(cb);
+   }
+   if (ok) {
+      kernel_bind(&k, im.v, smp, NULL, &out);
+      ok = kernel_run(&k, W / 8, H / 8, NULL, 0);
+   }
+   if (ok) {
+      /* RGBA8 is exact; fp16 holds k/255 to within 2^-11 relative. */
+      const float tol = fmt == VK_FORMAT_R8G8B8A8_UNORM ? 0.5f / 255.0f : 0.001f;
+      const float *o = out.map;
+      uint32_t bad[5] = {0}, first = UINT32_MAX;
+      for (uint32_t y = 0; y < H; y++)
+         for (uint32_t x = 0; x < W; x++) {
+            uint8_t e[4];
+            unsigned zone;
+            if (x >= sx0 && x < sx1)
+               dcc_expect(x, y, W, SHIFT, e), zone = ((x + SHIFT) * 4 / W) & 3;
+            else if (x < x1)
+               dcc_expect(x, y, W, 0, e), zone = (x * 4 / W) & 3;
+            else
+               memcpy(e, clear8, 4), zone = 4;
+            const float *p = o + ((size_t)y * W + x) * 4;
+            bool wrong = false;
+            for (int c = 0; c < 4; c++)
+               wrong |= fabsf(p[c] - e[c] / 255.0f) > tol;
+            if (wrong) {
+               if (first == UINT32_MAX)
+                  first = y * W + x;
+               bad[zone]++;
+            }
+         }
+      vlog("%s: wrong texels: constant %u, gradient %u, noise %u, checker %u, clear %u\n", name, bad[0],
+           bad[1], bad[2], bad[3], bad[4]);
+      if (first != UINT32_MAX) {
+         const float *p = o + (size_t)first * 4;
+         ok = failf("%s: %u wrong texels, first at (%u,%u) = (%.4f %.4f %.4f %.4f)", name,
+                    bad[0] + bad[1] + bad[2] + bad[3] + bad[4], first % W, first / W, p[0], p[1], p[2],
+                    p[3]);
+      }
+   }
+   kernel_destroy(&k);
+   buf_destroy(&out);
+   if (smp)
+      vkDestroySampler(C.dev, smp, NULL);
+   gfx_destroy(&g);
+   img_destroy(&im);
+   return ok;
+}
+
+static bool
+test_dcc_readback(void)
+{
+   bool ok = dcc_case(VK_FORMAT_R8G8B8A8_UNORM, "RGBA8");
+   if (!ok)
+      printf("    %s\n", fail_msg);
+   if (!dcc_case(VK_FORMAT_R16G16B16A16_SFLOAT, "RGBA16F")) {
+      printf("    %s\n", fail_msg);
+      ok = false;
+   }
+   return ok ? true : failf("see the lines above");
 }
 
 static bool
@@ -1755,6 +1899,7 @@ static const struct {
 } tests[] = {
    {"scissor_tiles", test_scissor_tiles, "scissored per-tile draws stay inside their tile (24d4052)"},
    {"filter_linear", test_filter_linear, "linear filtering of 32-bit float / 16-bit formats, 3D LUTs (c6876df)"},
+   {"dcc_readback", test_dcc_readback, "DCC-compressed renders (constant/gradient/noise/checker, clear) read back by the texture unit"},
    {"bc_decode", test_bc_decode, "BC1/BC4/BC5/BC7 emulation against a CPU decoder"},
    {"subgroup64", test_subgroup64, "subgroup shuffles across wave halves, reductions"},
    {"mesh_shader", test_mesh_shader, "VK_EXT_mesh_shader draws (cc87fdf)"},

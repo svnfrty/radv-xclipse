@@ -837,6 +837,7 @@ set_viewport(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
  *   GB_RTT_NOREAD       rtt: no attachment-to-texture barrier at the end of each pass
  *   GB_RTT_NODRAW       rtt: the passes without their 8 draws (pass overhead alone)
  *   GB_POST_SKIP=bits   deferred post: 1 no LUT sample, 2 no HDR read, 4 no bloom read
+ *   GB_POST_HDR_NEAREST deferred post: sample the HDR target nearest (same texels, no filtering)
  *   GB_BLOOM_NOBARRIER  deferred: no barrier between the bloom dispatches (the last one stays) */
 static bool
 gb_flag(const char *name)
@@ -1494,7 +1495,9 @@ setup_deferred(void)
       /* The LUT is sampled linear although Xclipse may not report FILTER_LINEAR for it: that is
        * what the game does (see tonemap.frag). */
       const struct dw dp[4] = {
-         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .sampler = F.linear_clamp, .view = F.hdr.v,
+         /* GB_POST_HDR_NEAREST: same texels (the tonemap samples texel centres), no filtering. */
+         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          .sampler = gb_flag("GB_POST_HDR_NEAREST") ? F.nearest : F.linear_clamp, .view = F.hdr.v,
           .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .sampler = F.linear_clamp, .view = F.bloom_mip[0],
           .layout = VK_IMAGE_LAYOUT_GENERAL},
