@@ -566,6 +566,10 @@ lower_doubles_instr_to_soft(nir_builder *b, nir_alu_instr *instr,
       mangled_name = "__fp64_to_uint64(u641;";
       break;
    case nir_op_f2f64:
+      /* f2f64 of a double is a copy: nir_opt_algebraic folds the inexact f2f64(f2f32(a@64)) into
+       * it, and __fp32_to_fp64 would read only the low dword. */
+      if (instr->src[0].src.ssa->bit_size == 64)
+         return nir_mov_alu(b, instr->src[0], instr->def.num_components);
       name = "__fp32_to_fp64";
       mangled_name = "__fp32_to_fp64(f1;";
       break;
