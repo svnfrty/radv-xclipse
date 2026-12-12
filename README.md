@@ -34,14 +34,19 @@ Based on upstream v1.9.5 (Mesa 27.0.0-devel):
 | Barriers after compute writes skip the L2 cache flush | a compute-to-compute barrier takes about 10 µs instead of 19, like Samsung's driver: bloom and other compute chains run about 11% faster |
 | Colour and depth caches are tracked apart | a render pass without a depth target no longer leaves every later barrier paying a full GPU drain: chains of small render-to-texture passes (emulators) run 18% faster, a deferred frame 9% |
 | Scratch memory per wave is rounded up to 1 KiB | shaders that spill to scratch memory (large local arrays, heavy register pressure) could overwrite each other's spills: the compiler counts scratch in 256-byte units, the GPU reads the size in 1 KiB units. From [vscunha's PR #38 upstream](https://github.com/JimVulkan/radv-xclipse/pull/38) for the 940, here in a leaner form for the 960 |
+| No colour compression (DCC) in Peanuts | Peanuts native (Switch) places every render target at its address in the emulated console memory, so targets of other sizes and formats overlap, and a block compressed through one decoded as garbage through another: flickering black and coloured blocks along terrain edges in Breath of the Wild. Other apps keep DCC |
 
-Switches for the last three, to rule them out when something renders wrong (environment variable,
-or `setprop` on Android): `RADV_XCLIPSE_FILTER3D=0` (`debug.radv_xclipse_filter3d 0`) turns the
-LUT filtering off, `RADV_XCLIPSE_BARRIER_L2=0` (`debug.radv_xclipse_barrier_l2 0`) restores the L2
-flushes, and `RADV_XCLIPSE_RBCLEAN=0` (`debug.radv_xclipse_rbclean 0`) restores every colour and
-depth cache flush. `RADV_XCLIPSE_SCRATCH` (`debug.radv_xclipse_scratch`) picks the scratch fix:
-`0` off, `1` PR #38's stride (right whichever unit the GPU reads, four times the scratch memory),
-`2` rounding to 1 KiB (the default on the 960; the 940 defaults to `1`).
+Switches to rule a change out when something renders wrong (environment variable, or `setprop` on
+Android):
+
+- `RADV_XCLIPSE_FILTER3D=0` (`debug.radv_xclipse_filter3d 0`) turns the LUT filtering off;
+- `RADV_XCLIPSE_BARRIER_L2=0` (`debug.radv_xclipse_barrier_l2 0`) restores the L2 flushes;
+- `RADV_XCLIPSE_RBCLEAN=0` (`debug.radv_xclipse_rbclean 0`) restores every colour and depth cache
+  flush;
+- `RADV_XCLIPSE_SCRATCH` (`debug.radv_xclipse_scratch`) picks the scratch fix: `0` off, `1` PR #38's
+  stride (right whichever unit the GPU reads, four times the scratch memory), `2` rounding to 1 KiB
+  (the default on the 960; the 940 defaults to `1`);
+- `RADV_XCLIPSE_DCC=1` (`debug.radv_xclipse_dcc 1`) keeps DCC in Peanuts.
 
 Earlier fixes from this fork, now part of upstream: the S26's gralloc buffers (the driver failed to
 start on the S26 without it), the checkerboard lighting (`ALTERNATE_RBS_PER_TILE` off), and the
@@ -79,6 +84,8 @@ Nothing here changes what the driver does unless you turn it on.
   and a layer that traces every Vulkan call (`setprop debug.radv_xclipse_ptrace 1`).
 - **Debugging switches** (environment variable `RADV_XCLIPSE_*`, or `setprop debug.radv_xclipse_*`
   on Android; the logs go to logcat):
+  - `log 1`: also logs each colour target's DCC decision (tag `RADV_DCC`) and where it is bound
+    in memory (`RADV_BIND`), to find render targets that overlap;
   - `fmtlog`: logs each colour target setup, 3D and wide image view and sampler filter, with the
     fragment shader hash;
   - `rb`, `rbva`, `rbchain`: read attachments and bound buffers back after chosen draws, into the
